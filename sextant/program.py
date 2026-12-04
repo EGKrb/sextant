@@ -1,0 +1,303 @@
+"""A Sextant project: a binary, its automatic analysis, the user's changes (the database) and the decompiler.
+
+    p = Program.open("prog.exe")
+    for f in p.functions(): print(hex(f.start), p.name_of(f.start))
+    p.set_name(0x140001000, "main")
+    print(p.decompile(0x140001000))
+"""
+from __future__ import annotations
+
+import os
+
+from . import analysis as analysis_mod
+from . import db as db_mod
+from . import disasm, loader
+
+
+class Program:
+    def __init__(self, binary: loader.Binary, database: db_mod.Database | None = None, progress=None):
+        self.binary = binary
+        self.db = database
+        self.patches: dict[int, bytes] = {}
+        if database:
+            self._apply_patches(database.patches())
+        self.proc = disasm.Processor(binary)
+        self.analysis = analysis_mod.Analysis(binary, self.proc).run(progress)
+        self._apply_function_changes()
+        self._decompiler = None
+        self._listing = None
+        self._cache: dict[str, dict] = {}
+
+    # ------------------------------------------------------------------------------------------ open ---
+    @classmethod
+    def open(cls, path: str, database: str | None = None, language: str | None = None, base: int | None = None,
+             progress=None) -> "Program":
+        """the binary at path with its project (database: the .sxdb file, default <path>.sxdb; a new project
+        records how the binary was loaded, later opens load it the same way)"""
+        dbpath = database or path + ".sxdb"
+        d = db_mod.Database(dbpath)
+        language = language or d.meta("language_override")
+        if base is None and d.meta("base_override"):
+            base = int(d.meta("base_override"), 16)
+        binary = loader.load(path, base=base, language=language)
+        digest = db_mod.sha256(path)
+        if d.meta("sha256") and d.meta("sha256") != digest:
+            if not d.is_empty():
+                raise ValueError(f"{dbpath} belongs to another version of {os.path.basename(path)}")
+            d.reset()       # nothing of the user's in it: start again
+        if not d.meta("sha256"):
+            d.set_meta("sha256", digest)
+            d.set_meta("format", binary.format)
+            d.set_meta("language", binary.language)
+            d.set_meta("compiler", binary.compiler)
+            if language:
+                d.set_meta("language_override", language)
+            if base is not None:
+                d.set_meta("base_override", f"{base:x}")
+        return cls(binary, d, progress)
+
+    def close(self):
+        if self._decompiler:
+            self._decompiler.close()
+        if self.db:
+            self.db.close()
+
+    # -------------------------------------------------------------------------------------- patches ---
+    def _apply_patches(self, patches: dict[int, bytes]):
+        data = bytearray(self.binary.data)
+        for a, d in patches.items():
+            seg = self.binary.segment_at(a)
+            if seg and a - seg.start + len(d) <= seg.filesize:
+                o = seg.offset + (a - seg.start)
+                data[o:o + len(d)] = d
+                self.patches[a] = d
+        self.binary.data = bytes(data)
+
+    def patch(self, address: int, data: bytes):
+        """bytes written over the image (and recorded in the project); the analysis of the function is redone"""
+        seg = self.binary.segment_at(address)
+        if not seg or address - seg.start + len(data) > seg.filesize:
+            raise ValueError(f"{address:x}: not in the file's bytes")
+        if self.db:
+            self.db.set_patch(address, data)
+        self._apply_patches({address: data})
+        self._reanalyze(address)
+
+    def _reanalyze(self, address: int):
+        f = self.analysis.function_at(address)
+        self.proc.cache.clear()
+        if f:
+            self._drop_function(f.start)
+            self.analysis._function(f.start, f.name, f.thumb, [])
+            self.analysis._sorted = sorted(self.analysis.insns)
+        self._changed()
+
+    # ------------------------------------------------------------------------------------ functions ---
+    def _apply_function_changes(self):
+        if not self.db:
+            return
+        for a, (action, thumb) in sorted(self.db.function_changes().items()):
+            if action == "del" and a in self.analysis.functions:
+                self._drop_function(a)
+            elif action == "add" and a not in self.analysis.functions:
+                self.analysis._function(a, None, thumb, [])
+        self.analysis._sorted = sorted(self.analysis.insns)
+
+    def _drop_function(self, start: int):
+        f = self.analysis.functions.pop(start, None)
+        if not f:
+            return
+        for blk in f.blocks.values():
+            for a in blk.insns:
+                if self.analysis.owner.get(a) == start:
+                    del self.analysis.owner[a]
+                    self.analysis.insns.pop(a, None)
+
+    def add_function(self, address: int, thumb: bool = False):
+        if address in self.analysis.functions:
+            return self.analysis.functions[address]
+        old = self.analysis.function_at(address)
+        if old:     # code of another function becomes a function of its own
+            self._drop_function(old.start)
+        queue = []
+        f = self.analysis._function(address, None, thumb, queue)
+        if old:
+            self.analysis._function(old.start, old.name, old.thumb, [])
+        self.analysis._sorted = sorted(self.analysis.insns)
+        if self.db:
+            self.db.set_function(address, "add", thumb)
+        self._changed()
+        return f
+
+    def delete_function(self, address: int):
+        f = self.analysis.function_at(address)
+        if not f:
+            return
+        self._drop_function(f.start)
+        self.analysis._sorted = sorted(self.analysis.insns)
+        if self.db:
+            self.db.set_function(f.start, "del")
+        self._changed()
+
+    def functions(self):
+        return sorted(self.analysis.functions.values(), key=lambda f: f.start)
+
+    def function_at(self, address: int):
+        return self.analysis.function_at(address)
+
+    # ---------------------------------------------------------------------------------------- names ---
+    def _cached(self, key, load):
+        if key not in self._cache:
+            self._cache[key] = load() if self.db else {}
+        return self._cache[key]
+
+    def user_names(self) -> dict[int, str]:
+        return self._cached("names", lambda: self.db.names())
+
+    def prototypes(self) -> dict[int, str]:
+        return self._cached("prototypes", lambda: self.db.prototypes())
+
+    def set_prototype(self, address: int, decl: str | None):
+        self.db.set_prototype(address, decl)
+        self._changed()
+
+    def name_of(self, address: int, auto: bool = True) -> str | None:
+        """the name at address: the user's, a function's, a symbol, an import slot, a string; with auto, the
+        names IDA-style tools give referenced addresses (loc_, off_, unk_)"""
+        n = self.user_names().get(address)
+        if n:
+            return n
+        a = self.analysis
+        f = a.functions.get(address)
+        if f:
+            return f.name
+        n = self.binary.symbols.get(address) or a.names.get(address)
+        if n:
+            return n
+        s = a.strings.get(address)
+        if s and address in a.xrefs_to:
+            return a.string_name(s)
+        if auto and address in a.xrefs_to:
+            if address in a.insns:
+                return f"loc_{address:x}"
+            return f"unk_{address:x}"
+        return None
+
+    def set_name(self, address: int, name: str | None):
+        if not self.db:
+            raise RuntimeError("no project database")
+        f = self.analysis.functions.get(address)
+        if f and name:
+            f.name = name
+        self.db.set_name(address, name)
+        self._changed()
+
+    def function_names(self) -> dict[int, str]:
+        """every function's effective name (for the decompiler)"""
+        user = self.user_names()
+        out = {a: user.get(a, f.name) for a, f in self.analysis.functions.items()}
+        for a, n in self.binary.symbols.items():
+            out.setdefault(a, user.get(a, n))
+        return out
+
+    def address_of(self, name: str) -> int | None:
+        for a, n in self.user_names().items():
+            if n == name:
+                return a
+        for a, f in self.analysis.functions.items():
+            if f.name == name:
+                return a
+        for a, n in list(self.binary.symbols.items()) + list(self.analysis.names.items()):
+            if n == name:
+                return a
+        for imp in self.binary.imports:          # an import: its slot
+            if imp.name == name:
+                return imp.slot
+        for a, s in self.analysis.strings.items():
+            if self.analysis.string_name(s) == name:
+                return a
+        return None
+
+    # ------------------------------------------------------------------------------------- comments ---
+    def comment(self, address: int, kind: str = "eol") -> str | None:
+        return self.comments().get((address, kind))
+
+    def comments(self) -> dict[tuple[int, str], str]:
+        return self._cached("comments", lambda: self.db.comments())
+
+    def set_comment(self, address: int, text: str | None, kind: str = "eol"):
+        self.db.set_comment(address, text, kind)
+        self._changed(decompiler=False)
+
+    # ---------------------------------------------------------------------------------------- xrefs ---
+    def xrefs_to(self, address: int) -> list[tuple[int, str]]:
+        return sorted(self.analysis.xrefs_to.get(address, ()))
+
+    def xrefs_from(self, address: int) -> list[tuple[int, str]]:
+        return sorted(self.analysis.xrefs_from.get(address, ()))
+
+    def describe(self, address: int) -> str:
+        """an address as name+offset (sub_401000+1C), as IDA writes references"""
+        f = self.analysis.function_at(address)
+        if f:
+            base = self.name_of(f.start) or f.name
+            return base if address == f.start else f"{base}+{address - f.start:X}"
+        n = self.name_of(address)
+        return n or f"{address:x}"
+
+    # --------------------------------------------------------------------------------- decompiler ---
+    @property
+    def decompiler(self):
+        if self._decompiler is None:
+            from .decompiler import Decompiler
+            self._decompiler = Decompiler(self)
+        return self._decompiler
+
+    def decompile(self, address: int, mode: str = "") -> str:
+        f = self.analysis.function_at(address)
+        return self.decompiler.decompile(f.start if f else address, mode)
+
+    # ------------------------------------------------------------------------------------- listing ---
+    def listing(self):
+        if self._listing is None:
+            from .listing import Listing
+            self._listing = Listing(self)
+        return self._listing
+
+    def _changed(self, decompiler: bool = True):
+        self._listing = None
+        self._cache.clear()
+        if decompiler and self._decompiler:
+            self._decompiler.invalidate()
+
+    # ------------------------------------------------------------------------------------- queries ---
+    def read(self, address: int, size: int) -> bytes:
+        return self.binary.read(address, size)
+
+    def segments(self):
+        return self.binary.segments
+
+    def imports(self):
+        return self.binary.imports
+
+    def exports(self):
+        return self.binary.exports
+
+    def strings(self):
+        return sorted(self.analysis.strings.values(), key=lambda s: s.address)
+
+    def instruction(self, address: int):
+        return self.analysis.instruction_at(address)
+
+    def search_bytes(self, pattern: bytes, start: int | None = None):
+        """the addresses where pattern occurs in the file's bytes of the segments"""
+        out = []
+        for s in self.binary.segments:
+            data = self.binary.data[s.offset:s.offset + min(s.size, s.filesize)]
+            i = data.find(pattern)
+            while i >= 0:
+                a = s.start + i
+                if start is None or a >= start:
+                    out.append(a)
+                i = data.find(pattern, i + 1)
+        return out

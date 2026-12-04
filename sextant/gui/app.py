@@ -1,0 +1,533 @@
+"""Sextant's main window.
+
+Keys (as in IDA-style tools): G go to, N rename, ; comment, : repeatable comment, X cross-references, P create a
+function, Del delete the function, Space listing / graph, F5 pseudocode, Esc back, Ctrl+Enter forward, Alt+T text
+search, Alt+B byte search.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import sys
+import traceback
+
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog, QStackedWidget, QTabWidget,
+                               QVBoxLayout, QWidget)
+
+from .. import __version__, loader
+from ..program import Program
+from .dialogs import XrefsDialog, ask_address, ask_text
+from .views import GraphView, HexView, ListingView, PseudocodeView, Table, mono
+
+
+class Loader(QObject):
+    done = Signal(object, str)
+    progress = Signal(object)
+
+    def __init__(self, path, db, language, base):
+        super().__init__()
+        self.args = (path, db, language, base)
+
+    def run(self):
+        path, db, language, base = self.args
+        try:
+            p = Program.open(path, database=db, language=language, base=base, progress=self.progress.emit)
+            p.listing()
+            self.done.emit(p, "")
+        except Exception as e:
+            self.done.emit(None, f"{e}\n\n{traceback.format_exc()}")
+
+
+class Console(QWidget):
+    """the output window and a Python line: `program`, `ui` and `sextant` are defined"""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.out = QPlainTextEdit()
+        self.out.setReadOnly(True)
+        self.out.setFont(mono(9))
+        self.line = QLineEdit()
+        self.line.setFont(mono(9))
+        self.line.setPlaceholderText("Python")
+        self.line.returnPressed.connect(self.run)
+        self.ns = {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.out)
+        lay.addWidget(self.line)
+
+    def log(self, text: str):
+        self.out.appendPlainText(text.rstrip("\n"))
+
+    def run(self):
+        code = self.line.text()
+        self.line.clear()
+        if not code.strip():
+            return
+        import sextant
+        self.ns.update(program=self.window.program, ui=self.window, sextant=sextant)
+        self.log(f">>> {code}")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                try:
+                    r = eval(compile(code, "<console>", "eval"), self.ns)
+                    if r is not None:
+                        print(repr(r))
+                except SyntaxError:
+                    exec(compile(code, "<console>", "exec"), self.ns)
+            except Exception:
+                traceback.print_exc()
+        if buf.getvalue():
+            self.log(buf.getvalue())
+        self.window.refresh()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.program: Program | None = None
+        self.history: list[int] = []
+        self.future: list[int] = []
+        self.current: int | None = None
+        self.setWindowTitle(f"Sextant {__version__}")
+        self.resize(1500, 920)
+        self.console = Console(self)
+        self._docks()
+        self._actions()
+        self.status = QLabel()
+        self.statusBar().addWidget(self.status, 1)
+        self.setCentralWidget(QLabel("File > Open (Ctrl+O), or drop a file here", alignment=Qt.AlignCenter))
+        self.setAcceptDrops(True)
+
+    # ----------------------------------------------------------------------------------------- layout ---
+    def _dock(self, title, widget, area):
+        d = QDockWidget(title, self)
+        d.setObjectName(title)
+        d.setWidget(widget)
+        self.addDockWidget(area, d)
+        return d
+
+    def _docks(self):
+        self.functions = Table(["Function name", "Start", "Length"])
+        self.strings = Table(["Address", "Type", "String"])
+        self.imports = Table(["Address", "Name", "Library"])
+        self.exports = Table(["Address", "Name"])
+        self.segments = Table(["Name", "Start", "End", "R", "W", "X"])
+        for t in (self.functions, self.strings, self.imports, self.exports, self.segments):
+            t.activated.connect(self.jump)
+        self.d_functions = self._dock("Functions", self.functions, Qt.LeftDockWidgetArea)
+        self.d_output = self._dock("Output", self.console, Qt.BottomDockWidgetArea)
+        self.d_strings = self._dock("Strings", self.strings, Qt.BottomDockWidgetArea)
+        self.d_imports = self._dock("Imports", self.imports, Qt.BottomDockWidgetArea)
+        self.d_exports = self._dock("Exports", self.exports, Qt.BottomDockWidgetArea)
+        self.d_segments = self._dock("Segments", self.segments, Qt.BottomDockWidgetArea)
+        for d in (self.d_strings, self.d_imports, self.d_exports, self.d_segments):
+            self.tabifyDockWidget(self.d_output, d)
+        self.d_output.raise_()
+        self.resizeDocks([self.d_functions], [330], Qt.Horizontal)
+        self.resizeDocks([self.d_output], [230], Qt.Vertical)
+
+    def _act(self, menu, text, slot, key=None):
+        a = QAction(text, self)
+        if key:
+            a.setShortcut(QKeySequence(key))
+            a.setShortcutContext(Qt.ApplicationShortcut)
+        a.triggered.connect(slot)
+        menu.addAction(a)
+        return a
+
+    def _actions(self):
+        m = self.menuBar()
+        f = m.addMenu("&File")
+        self._act(f, "&Open...", self.open_dialog, "Ctrl+O")
+        self._act(f, "Open &raw binary...", self.open_raw_dialog)
+        self._act(f, "&Run script...", self.run_script, "Alt+F7")
+        self._act(f, "&Export listing...", self.export_listing)
+        f.addSeparator()
+        self._act(f, "E&xit", self.close, "Alt+X")
+        e = m.addMenu("&Edit")
+        self._act(e, "&Rename", self.rename, "N")
+        self._act(e, "&Comment", self.comment, ";")
+        self._act(e, "Repeatable comment", lambda: self.comment("repeat"), ":")
+        self._act(e, "Function comment", lambda: self.comment("func"))
+        self._act(e, "&Create function", self.create_function, "P")
+        self._act(e, "&Delete function", self.delete_function, "Del")
+        self._act(e, "Set function &prototype", self.set_prototype, "Y")
+        self._act(e, "&Patch bytes...", self.patch_bytes)
+        self._act(e, "&Bookmark", self.bookmark, "Alt+M")
+        j = m.addMenu("&Jump")
+        self._act(j, "Jump to &address...", self.goto_dialog, "G")
+        self._act(j, "&Back", self.back, "Esc")
+        self._act(j, "&Forward", self.forward, "Ctrl+Return")
+        self._act(j, "&Cross-references", self.xrefs, "X")
+        self._act(j, "Jump to &entry point", lambda: self.program and self.jump(self.program.binary.entries[0][0]), "Ctrl+E")
+        s = m.addMenu("&Search")
+        self._act(s, "&Text...", self.search_text, "Alt+T")
+        self._act(s, "&Bytes...", self.search_bytes, "Alt+B")
+        v = m.addMenu("&View")
+        self._act(v, "Listing / &graph", self.toggle_graph, "Space")
+        self._act(v, "&Pseudocode", self.pseudocode, "F5")
+        self._act(v, "&Hex", lambda: self.tabs and self.tabs.setCurrentIndex(2))
+        for d in (self.d_functions, self.d_output, self.d_strings, self.d_imports, self.d_exports, self.d_segments):
+            v.addAction(d.toggleViewAction())
+        h = m.addMenu("&Help")
+        self._act(h, "&About", lambda: QMessageBox.about(self, "Sextant", f"Sextant {__version__}\nDisassembler and "
+                  "decompiler: Ghidra's SLEIGH processors (pypcode) and decompiler (Apache-2.0), LIEF, Qt."))
+
+    # ------------------------------------------------------------------------------------------- open ---
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if urls:
+            self.open(urls[0].toLocalFile())
+
+    def open_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open a binary")
+        if path:
+            self.open(path)
+
+    def open_raw_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open a raw binary")
+        if not path:
+            return
+        language, ok = QInputDialog.getItem(self, "Processor", "Language:", loader.languages(), 0, True)
+        if not ok:
+            return
+        base, ok = QInputDialog.getText(self, "Base", "Load address (hex):", text="0")
+        if ok:
+            self.open(path, language=language, base=int(base, 16))
+
+    def open(self, path, db=None, language=None, base=None):
+        self.console.log(f"loading {path}")
+        dlg = QProgressDialog("Analyzing...", None, 0, 0, self)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(200)
+        self._thread = QThread()
+        self._loader = Loader(path, db, language, base)
+        self._loader.moveToThread(self._thread)
+        self._thread.started.connect(self._loader.run)
+        self._loader.progress.connect(lambda n: dlg.setLabelText(f"Analyzing... {n} functions"))
+
+        def done(program, error):
+            dlg.close()
+            self._thread.quit()
+            if program is None:
+                QMessageBox.critical(self, "Sextant", f"Cannot open {path}:\n{error}")
+                return
+            self.set_program(program)
+        self._loader.done.connect(done)
+        self._thread.start()
+
+    def set_program(self, p: Program):
+        if self.program:
+            self.program.close()
+        self.program = p
+        b = p.binary
+        self.setWindowTitle(f"Sextant {__version__} - {os.path.basename(b.path)}")
+        self.listing = ListingView(p)
+        self.graph = GraphView(p)
+        self.pseudo = PseudocodeView(p)
+        self.hex = HexView(p)
+        self.disasm = QStackedWidget()
+        self.disasm.addWidget(self.listing)
+        self.disasm.addWidget(self.graph)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.disasm, "Disassembly")
+        self.tabs.addTab(self.pseudo, "Pseudocode")
+        self.tabs.addTab(self.hex, "Hex")
+        self.setCentralWidget(self.tabs)
+        self._size_docks()
+        QTimer.singleShot(0, self._size_docks)
+        for v in (self.listing, self.graph, self.pseudo):
+            v.navigate.connect(self.jump)
+        self.listing.addressChanged.connect(self._moved)
+        self.fill_tables()
+        self.console.log(f"{b.format} {b.language} ({b.compiler}), {len(p.analysis.functions)} functions, "
+                         f"{len(p.analysis.insns)} instructions, {len(p.analysis.strings)} strings")
+        self.history, self.future = [], []
+        self.jump(b.entries[0][0] if b.entries else b.segments[0].start, record=False)
+
+    def _size_docks(self):
+        self.resizeDocks([self.d_functions], [max(300, self.width() // 5)], Qt.Horizontal)
+        self.resizeDocks([self.d_output], [max(180, self.height() // 4)], Qt.Vertical)
+
+    def fill_tables(self):
+        p = self.program
+        self.functions.set_rows([(f.start, [p.name_of(f.start) or f.name, f.start, f.end - f.start]) for f in p.functions()])
+        self.functions.view.sortByColumn(1, Qt.AscendingOrder)
+        self.functions.view.setColumnWidth(0, 190)
+        self.strings.set_rows([(s.address, [s.address, "UTF-16" if s.wide else "C", s.text]) for s in p.strings()])
+        self.imports.set_rows([(i.slot, [i.slot, i.name, i.library]) for i in p.binary.imports])
+        self.exports.set_rows([(a, [a, n]) for a, n in sorted(p.binary.exports.items())])
+        self.segments.set_rows([(s.start, [s.name, s.start, s.end, "R" if s.read else "", "W" if s.write else "",
+                                           "X" if s.execute else ""]) for s in p.binary.segments])
+
+    def refresh(self):
+        if not self.program:
+            return
+        self.listing.reload()
+        self.fill_tables()
+        if self.disasm.currentWidget() is self.graph and self.current is not None:
+            self.graph.show_function(self.program.function_at(self.current), self.current)
+
+    # ------------------------------------------------------------------------------------ navigation ---
+    def _moved(self, address: int):
+        self.current = address
+        p = self.program
+        seg = p.binary.segment_at(address)
+        f = p.function_at(address)
+        where = p.describe(address) if f else ""
+        self.status.setText(f"{seg.name if seg else '?'}:{address:X}   {where}")
+
+    def jump(self, address: int, record=True):
+        if self.program is None or address is None:
+            return
+        if record and self.current is not None and self.current != address:
+            self.history.append(self.current)
+            self.future.clear()
+        self.current = address
+        self.listing.goto(address)
+        if self.disasm.currentWidget() is self.graph:
+            self.graph.show_function(self.program.function_at(address), address)
+        if self.tabs.currentWidget() is self.pseudo:
+            self.pseudocode()
+        if self.tabs.currentWidget() is self.hex:
+            self.hex.goto(address)
+        self._moved(address)
+
+    def back(self):
+        if self.history:
+            self.future.append(self.current)
+            self.jump(self.history.pop(), record=False)
+
+    def forward(self):
+        if self.future:
+            self.history.append(self.current)
+            self.jump(self.future.pop(), record=False)
+
+    def goto_dialog(self):
+        if self.program:
+            a = ask_address(self, self.program)
+            if a is not None:
+                self.jump(a)
+
+    def toggle_graph(self):
+        if not self.program or self.tabs.currentWidget() is not self.disasm:
+            return
+        if self.disasm.currentWidget() is self.listing:
+            self.graph.show_function(self.program.function_at(self.current), self.current)
+            self.disasm.setCurrentWidget(self.graph)
+        else:
+            self.disasm.setCurrentWidget(self.listing)
+            self.listing.goto(self.current)
+
+    def pseudocode(self):
+        p = self.program
+        if not p or self.current is None:
+            return
+        f = p.function_at(self.current)
+        if f is None:
+            self.console.log(f"{self.current:x}: not in a function (P creates one)")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            text = p.decompile(f.start)
+        except Exception as e:
+            text = f"/* the decompiler failed: {e} */"
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.pseudo.show_code(f.start, text)
+        self.tabs.setCurrentWidget(self.pseudo)
+
+    # --------------------------------------------------------------------------------------- editing ---
+    def _target(self) -> int | None:
+        """the address the command applies to: the name under the mouse in the listing, else the cursor"""
+        return self.current
+
+    def rename(self):
+        p = self.program
+        if not p or self.current is None:
+            return
+        a = self.current
+        if self.tabs.currentWidget() is self.pseudo and self.pseudo.address is not None:
+            from .views import resolve
+            w = self.pseudo.word_under_cursor()
+            t = resolve(p, w)
+            a = t if t is not None else self.pseudo.address
+        name = ask_text(self, "Rename", f"Name of {a:X}:", p.name_of(a, auto=False) or "")
+        if name is None:
+            return
+        name = name.strip()
+        if name and p.address_of(name) not in (None, a):
+            QMessageBox.warning(self, "Rename", f"{name} is already used")
+            return
+        p.set_name(a, name or None)
+        self.refresh()
+        if self.tabs.currentWidget() is self.pseudo:
+            self.pseudocode()
+
+    def comment(self, kind="eol"):
+        p = self.program
+        if not p or self.current is None:
+            return
+        a = self.current
+        if kind == "func":
+            f = p.function_at(a)
+            if not f:
+                return
+            a = f.start
+        text = ask_text(self, "Comment", f"Comment at {a:X}:", p.comment(a, kind) or "")
+        if text is not None:
+            p.set_comment(a, text or None, kind)
+            self.refresh()
+
+    def create_function(self):
+        if self.program and self.current is not None:
+            self.program.add_function(self.current)
+            self.refresh()
+
+    def delete_function(self):
+        if self.program and self.current is not None and self.program.function_at(self.current):
+            self.program.delete_function(self.current)
+            self.refresh()
+
+    def set_prototype(self):
+        p = self.program
+        if not p or self.current is None:
+            return
+        f = p.function_at(self.current)
+        if not f:
+            return
+        decl = ask_text(self, "Prototype", f"Prototype of {p.name_of(f.start)}:", p.prototypes().get(f.start, ""))
+        if decl is not None:
+            p.set_prototype(f.start, decl or None)
+            self.refresh()
+
+    def patch_bytes(self):
+        p = self.program
+        if not p or self.current is None:
+            return
+        old = p.read(self.current, 16).hex(" ")
+        text = ask_text(self, "Patch bytes", f"Bytes at {self.current:X} (hex):", old)
+        if text:
+            try:
+                p.patch(self.current, bytes.fromhex(text))
+            except ValueError as e:
+                QMessageBox.warning(self, "Patch", str(e))
+            self.refresh()
+
+    def bookmark(self):
+        p = self.program
+        if p and self.current is not None:
+            text = ask_text(self, "Bookmark", f"Bookmark at {self.current:X}:", "")
+            if text is not None:
+                p.db.set_bookmark(self.current, text)
+
+    def xrefs(self):
+        p = self.program
+        if not p or self.current is None:
+            return
+        a = self.current
+        if self.tabs.currentWidget() is self.pseudo and self.pseudo.address is not None:
+            from .views import resolve
+            t = resolve(p, self.pseudo.word_under_cursor())
+            a = t if t is not None else self.pseudo.address
+        else:
+            w = self.listing.selected_word()
+            from .views import resolve
+            t = resolve(p, w) if w else None
+            if t is not None and p.xrefs_to(t):
+                a = t
+        dlg = XrefsDialog(self, p, a)
+        if dlg.exec() and dlg.chosen is not None:
+            self.jump(dlg.chosen)
+
+    # ---------------------------------------------------------------------------------------- search ---
+    def search_text(self):
+        if not self.program:
+            return
+        text = ask_text(self, "Search", "Text in the listing:", getattr(self, "_last_text", ""))
+        if not text:
+            return
+        self._last_text = text
+        L = self.program.listing()
+        start = L.row_of(self.current) + 1 if self.current is not None else 0
+        n = len(L.rows)
+        for k in range(n):
+            i = (start + k) % n
+            if text.lower() in L.text(L.rows[i]).lower():
+                self.jump(L.rows[i].address)
+                return
+        self.console.log(f"not found: {text}")
+
+    def search_bytes(self):
+        if not self.program:
+            return
+        text = ask_text(self, "Search", "Bytes (hex):", "")
+        if not text:
+            return
+        try:
+            pattern = bytes.fromhex(text)
+        except ValueError:
+            return
+        hits = self.program.search_bytes(pattern, (self.current or 0) + 1) or self.program.search_bytes(pattern)
+        if hits:
+            self.jump(hits[0])
+            self.console.log(f"{len(hits)} occurrence(s), first at {hits[0]:X}")
+        else:
+            self.console.log("not found")
+
+    # ---------------------------------------------------------------------------------------- scripts ---
+    def run_script(self):
+        if not self.program:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Run a script", filter="Python (*.py)")
+        if not path:
+            return
+        import runpy
+        import sextant
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                runpy.run_path(path, init_globals={"program": self.program, "ui": self, "sextant": sextant},
+                               run_name="__main__")
+            except Exception:
+                traceback.print_exc()
+        self.console.log(buf.getvalue())
+        self.refresh()
+
+    def export_listing(self):
+        if not self.program:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export the listing", filter="Text (*.lst *.asm *.txt)")
+        if path:
+            L = self.program.listing()
+            with open(path, "w", encoding="utf-8") as f:
+                for r in L.rows:
+                    f.write(L.text(r) + "\n")
+            self.console.log(f"listing written to {path}")
+
+    def closeEvent(self, e):
+        if self.program:
+            self.program.close()
+        super().closeEvent(e)
+
+
+def run(path=None, db=None, language=None, base=None) -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Sextant")
+    app.setStyle("Fusion")
+    w = MainWindow()
+    w.show()
+    if path:
+        w.open(path, db, language, base)
+    return app.exec()

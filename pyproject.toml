@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sextant"
+dynamic = ["version"]
+description = "Interactive disassembler and decompiler: PE, ELF, Mach-O and raw images, every processor Ghidra's SLEIGH describes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = ["pypcode>=3.2", "lief>=0.16"]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6"]
+test = ["pytest"]
+
+[project.scripts]
+sextant = "sextant.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "sextant.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["sextant*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

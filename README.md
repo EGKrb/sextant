@@ -1,0 +1,138 @@
+# Sextant
+
+*[Français](README.fr.md)*
+
+Sextant is an interactive disassembler and decompiler for Windows. It opens PE, ELF and Mach-O files (or raw
+images), finds the functions, shows the listing, the control-flow graph and the C pseudocode of each function, and
+keeps your names, comments and patches in a project file next to the binary. Everything is also available from the
+command line and from Python.
+
+It is built on open components: Ghidra's SLEIGH processor descriptions (through [pypcode](https://github.com/angr/pypcode))
+for disassembly, Ghidra's decompiler (C++, built here as a small server), [LIEF](https://lief.re) for the file formats
+and Qt (PySide6) for the window.
+
+## What it does
+
+| | |
+|---|---|
+| **Formats** | PE (x86, x64, ARM, ARM64), ELF (executables, shared objects, relocations as imports), Mach-O (x86-64, ARM64), raw images at any address |
+| **Processors** | every SLEIGH language: x86/x64, ARM/Thumb, AArch64, MIPS (32/64, both endiannesses), PowerPC (32/64), RISC-V, SPARC, 68k, AVR, 8051 and more (`sextant --languages`) |
+| **Analysis** | recursive descent from entry points, exports, symbols and exception tables; tail calls; no-return functions; jump tables; import thunks; Thumb functions; delay slots; conditional returns (ARM IT blocks); PowerPC64 local entry points; ASCII and UTF-16 strings; cross-references |
+| **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
+| **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers, undefined bytes |
+| **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
+| **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, prototypes, bookmarks, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
+| **Scripting** | a Python API (`Program`), a console in the window, `sextant script` from the command line |
+
+Sextant does not include a debugger, library signatures or type libraries.
+
+## Installing
+
+**From a release**: download `sextant-<version>-win64.zip` from the
+[releases](https://github.com/EGKrb/sextant/releases), extract it, then with Python 3.10 or later:
+
+```
+pip install -r requirements.txt
+sextant.cmd gui program.exe
+```
+
+The archive holds the decompiler already built (`bin\sextant-decomp.exe`) and the processor specifications.
+
+**From the sources**, Python 3.10 or later:
+
+```
+python -m venv .venv
+.venv\Scripts\pip install pypcode lief PySide6
+```
+
+The decompiler is native code. Build it once with Visual Studio 2022 (C++ tools), CMake and Ninja:
+
+```
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+This produces `build\sextant-decomp.exe` and the compiled processor specifications in `build\specs`. Sextant finds
+them there (or through `SEXTANT_DECOMP` and `SEXTANT_SPECS`). Without them everything works except decompilation.
+
+## Using it
+
+The window:
+
+```
+python -m sextant gui program.exe
+```
+
+| Key | Action |
+|---|---|
+| `G` | jump to an address or a name |
+| `Esc` / `Ctrl+Enter` | back / forward |
+| `Space` | listing / graph |
+| `F5` | pseudocode of the current function |
+| `N` | rename |
+| `;` / `:` | comment / repeatable comment |
+| `X` | cross-references to the item |
+| `P` / `Del` | create / delete a function |
+| `Y` | function prototype |
+| `Alt+T` / `Alt+B` | search text / bytes |
+| `Alt+M` | bookmark |
+| `Alt+F7` | run a Python script |
+
+Double-clicking a name in the listing, the graph or the pseudocode follows it.
+
+The command line:
+
+```
+python -m sextant info program.exe
+python -m sextant functions program.exe
+python -m sextant disasm program.exe main
+python -m sextant decompile program.exe 0x140001000
+python -m sextant xrefs program.exe CreateFileW
+python -m sextant rename program.exe 0x140001000 parse_options
+python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
+```
+
+Python:
+
+```python
+from sextant import Program
+
+p = Program.open("program.exe")
+for f in p.functions():
+    print(hex(f.start), p.name_of(f.start))
+p.set_name(0x140001000, "parse_options")
+p.set_comment(0x140001010, "length of the argument")
+print(p.decompile(0x140001000))
+for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
+    print(kind, p.describe(frm))
+```
+
+## How it works
+
+- `sextant/loader.py` maps the file into segments and collects entry points, symbols, imports and exports.
+- `sextant/disasm.py` decodes instructions with SLEIGH and reads their p-code to classify them (jumps, calls,
+  returns, conditional forms) and to find the addresses they reference.
+- `sextant/analysis.py` finds the functions, their basic blocks, the cross-references and the strings.
+- `sextant/decompiler.py` drives `sextant-decomp` (`native/decomp_server.cpp`): the image, the import stand-ins, the
+  names, the read-only ranges and the processor context are sent over a pipe and the decompiler answers with C.
+- `sextant/program.py` puts them together with the project database (`sextant/db.py`); the analysis itself is
+  recomputed at each opening (it takes seconds) and only your changes are stored.
+- `sextant/gui/` is the window; `sextant/gui/layout.py` lays the graphs out.
+
+## Tests
+
+```
+.venv\Scripts\pip install pytest
+.venv\Scripts\python -m pytest
+```
+
+`tests/samples` holds the same small program built for thirteen targets (x86, x86-64, ARM, Thumb, AArch64, MIPS
+big and little endian, PowerPC, PowerPC64, RISC-V 32/64, Mach-O x86-64 and ARM64) by `tests/samples/build.sh`. The
+tests check the functions found, the strings, the listing and the decompiled C on each of them, the project file,
+raw images, the command line and the graph layout.
+
+## Licences
+
+Sextant is under the Apache License 2.0. `third_party/ghidra` holds parts of
+[Ghidra](https://github.com/NationalSecurityAgency/ghidra) (the decompiler and the processor specifications), under
+the Apache License 2.0 (see `third_party/ghidra/LICENSE` and `NOTICE`). pypcode is under the BSD 2-clause, Apache 2.0 and zlib licences,
+LIEF under the Apache License 2.0 and PySide6 under the LGPL v3.

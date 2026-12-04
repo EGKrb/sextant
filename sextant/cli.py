@@ -1,0 +1,145 @@
+"""Sextant's command line (headless use, scripts).
+
+    python -m sextant info      <file>
+    python -m sextant functions <file>
+    python -m sextant disasm    <file> [where]            the listing of a function (or of the whole image)
+    python -m sextant decompile <file> <where> [--raw]    the function's C (or Ghidra's p-code)
+    python -m sextant strings | imports | exports | segments <file>
+    python -m sextant xrefs     <file> <where>
+    python -m sextant rename    <file> <where> <name>
+    python -m sextant comment   <file> <where> <text>
+    python -m sextant script    <file> <script.py> [args...]   runs a script with `program` (and `sextant`) defined
+    python -m sextant gui       [file]
+
+<where> is an address (hex, 0x optional) or a name. Options for every command: --db <project.sxdb>,
+--language <Ghidra language id> and --base <hex> for a raw image, --languages to list the processors.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import runpy
+import sys
+
+from . import loader
+from .program import Program
+
+
+def parse_where(program: Program, where: str) -> int:
+    a = program.address_of(where)
+    if a is not None:
+        return a
+    try:
+        return int(where, 16)
+    except ValueError:
+        raise SystemExit(f"unknown address or name: {where}")
+
+
+def _open(args) -> Program:
+    base = int(args.base, 16) if args.base else None
+    return Program.open(args.file, database=args.db, language=args.language, base=base)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="sextant", description="Sextant: disassembler and decompiler")
+    ap.add_argument("--languages", action="store_true", help="list the processors (Ghidra language ids)")
+    sub = ap.add_subparsers(dest="command")
+
+    def command(name, *extra, help=""):
+        p = sub.add_parser(name, help=help)
+        if name != "gui":
+            p.add_argument("file")
+        else:
+            p.add_argument("file", nargs="?")
+        for e in extra:
+            p.add_argument(*e[0], **e[1])
+        p.add_argument("--db", help="the project file (default: <file>.sxdb)")
+        p.add_argument("--language", help="load a raw image of this processor (see --languages)")
+        p.add_argument("--base", help="the raw image's address (hex)")
+        return p
+
+    command("info", help="format, processor, segments, counts")
+    command("functions", help="the functions: address, size, name")
+    command("segments", help="the segments and their rights")
+    command("strings", help="the strings found")
+    command("imports", help="the imported functions and their slots")
+    command("exports", help="the exported names")
+    command("disasm", (["where"], {"nargs": "?"}), help="the listing of a function or address (all without one)")
+    command("decompile", (["where"], {}), (["--raw"], {"action": "store_true"}),
+            help="the C of a function (--raw: the p-code)")
+    command("xrefs", (["where"], {}), help="the references to an address")
+    command("rename", (["where"], {}), (["name"], {}), help="name an address (saved in the project)")
+    command("comment", (["where"], {}), (["text"], {}), help="comment an address (saved in the project)")
+    command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
+            help="run a Python script with `program` (the opened binary)")
+    command("gui", help="open the window")
+    args = ap.parse_args(argv)
+
+    if args.languages:
+        for lang in loader.languages():
+            print(lang)
+        return 0
+    if args.command is None:
+        ap.print_help()
+        return 1
+    if args.command == "gui":
+        from .gui.app import run
+        return run(args.file, db=args.db, language=args.language, base=int(args.base, 16) if args.base else None)
+
+    p = _open(args)
+    try:
+        c = args.command
+        b = p.binary
+        if c == "info":
+            print(f"file      {b.path}\nformat    {b.format}\nprocessor {b.language} ({b.compiler})\nbase      {b.base:#x}")
+            print(f"entries   {', '.join(f'{n} {a:#x}' for a, n in b.entries)}")
+            print(f"segments  {len(b.segments)}   functions {len(p.analysis.functions)}   instructions {len(p.analysis.insns)}"
+                  f"   strings {len(p.analysis.strings)}   imports {len(b.imports)}   exports {len(b.exports)}")
+        elif c == "functions":
+            for f in p.functions():
+                print(f"{f.start:#x}  {f.end - f.start:6x}  {p.name_of(f.start)}" + (f"  -> {f.thunk_of}" if f.thunk_of else ""))
+        elif c == "segments":
+            for s in b.segments:
+                r = ("R" if s.read else "-") + ("W" if s.write else "-") + ("X" if s.execute else "-")
+                print(f"{s.start:#x}-{s.end:#x}  {r}  {s.name}")
+        elif c == "strings":
+            for s in p.strings():
+                print(f"{s.address:#x}  {'W' if s.wide else 'A'}  {s.text!r}")
+        elif c == "imports":
+            for imp in b.imports:
+                print(f"{imp.slot:#x}  {imp.library}!{imp.name}" if imp.library else f"{imp.slot:#x}  {imp.name}")
+        elif c == "exports":
+            for a, n in sorted(b.exports.items()):
+                print(f"{a:#x}  {n}")
+        elif c == "disasm":
+            L = p.listing()
+            if args.where:
+                a = parse_where(p, args.where)
+                f = p.function_at(a)
+                lo, hi = (f.start, f.end) if f else (a, a + 0x40)
+                rows = [r for r in L.rows if lo <= r.address < hi]
+            else:
+                rows = L.rows
+            for r in rows:
+                print(L.text(r))
+        elif c == "decompile":
+            print(p.decompile(parse_where(p, args.where), "raw" if args.raw else ""))
+        elif c == "xrefs":
+            a = parse_where(p, args.where)
+            for frm, kind in p.xrefs_to(a):
+                print(f"{frm:#x}  {kind:5}  {p.describe(frm)}")
+        elif c == "rename":
+            p.set_name(parse_where(p, args.where), args.name)
+        elif c == "comment":
+            p.set_comment(parse_where(p, args.where), args.text)
+        elif c == "script":
+            sys.argv = [args.script] + list(args.args or [])
+            import sextant
+            runpy.run_path(args.script, init_globals={"program": p, "sextant": sextant}, run_name="__main__")
+    finally:
+        p.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

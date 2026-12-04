@@ -60,6 +60,8 @@ namespace
     std::map<uint64_t, std::string> gSymbols;
     std::vector<std::pair<uint64_t, uint64_t>> gConstant;   // writable ranges whose bytes do not change (RELRO, GOT)
     std::string gTarget;
+    std::map<uint64_t, std::string> gDataTypes;     // a global's type (typesys.encode form)
+    Datatype* ParseType(const std::string & text);
 
     std::string Hex(uint64_t value)
     {
@@ -131,6 +133,8 @@ namespace
         void adjustVma(long) override {}
     };
 
+    void ApplyPrototype(Funcdata* fd);
+
     // ---------------------------------------------------------------------------- global scope ---
     // Functions called by the decompiled code get Sextant's names
     class ImageScope : public ScopeInternal
@@ -147,7 +151,9 @@ namespace
             if(it == gSymbols.end())
                 return nullptr;
             auto self = const_cast<ImageScope*>(this);
-            return self->addFunction(addr, makeNameUnique(Identifier(it->second)))->getFunction();
+            Funcdata* made = self->addFunction(addr, makeNameUnique(Identifier(it->second)))->getFunction();
+            ApplyPrototype(made);
+            return made;
         }
     };
 
@@ -234,7 +240,21 @@ namespace
         {
             Datatype* type = nullptr;
             const int4 size = (int4)std::min<uint64_t>(d.size ? d.size : 1, 0x100000);
-            if(d.kind == 's')
+            auto typed = gDataTypes.find(address);
+            if(typed != gDataTypes.end())
+            {
+                try
+                {
+                    type = ParseType(typed->second);
+                }
+                catch(const LowlevelError & e)
+                {
+                    std::cerr << "global type: " << e.explain << "\n";
+                }
+            }
+            if(type)
+                ;
+            else if(d.kind == 's')
                 type = types->getTypeArray(size, types->getTypeChar(1));
             else if(d.kind == 'w')
                 type = types->getTypeArray(std::max(size / 2, 1), types->getTypeChar(2));
@@ -247,12 +267,214 @@ namespace
                 type = types->getTypeArray(size, types->getBase(1, TYPE_UNKNOWN));
             try
             {
-                global->addSymbol(global->makeNameUnique(Identifier(d.name)), type, Address(space, address), Address());
+                Symbol* sym = global->addSymbol(global->makeNameUnique(Identifier(d.name)), type, Address(space, address),
+                                                Address())->getSymbol();
+                if(typed != gDataTypes.end())
+                    global->setAttribute(sym, Varnode::typelock);
             }
             catch(const LowlevelError &)
             {
                 // overlaps another global: left unnamed
             }
+        }
+    }
+
+    // user types: the definition commands in order, the prototypes of functions, the types of globals
+    std::vector<std::string> gTypeLines;
+    std::map<uint64_t, std::string> gProtos;
+
+    std::string NextToken(std::istringstream & in)
+    {
+        std::string t;
+        if(!(in >> t))
+            throw LowlevelError("type description ends too early");
+        return t;
+    }
+
+    Datatype* ReadType(std::istringstream & in);
+
+    // f <convention|-> <varargs> <count> <return> (<name> <type>)*
+    void ReadPrototype(std::istringstream & in, PrototypePieces & pieces)
+    {
+        const std::string conv = NextToken(in);
+        const int varargs = std::stoi(NextToken(in));
+        const int count = std::stoi(NextToken(in));
+        pieces.model = conv == "-" ? nullptr : gArch->getModel(conv);
+        pieces.outtype = ReadType(in);
+        for(int i = 0; i < count; ++i)
+        {
+            pieces.innames.push_back(NextToken(in));
+            pieces.intypes.push_back(ReadType(in));
+        }
+        pieces.firstVarArgSlot = varargs ? count : -1;
+    }
+
+    Datatype* Sized(type_metatype meta, int4 size)
+    {
+        TypeFactory* types = gArch->types;
+        if(size == 1 || size == 2 || size == 4 || size == 8 || (meta == TYPE_FLOAT && (size == 10 || size == 16)))
+            return types->getBase(size, meta);
+        return types->getTypeArray(std::max(size, 1), types->getBase(1, TYPE_UNKNOWN));
+    }
+
+    // the prefix form of typesys.encode(): i4 u8 f8 c1 w2 b1 x4 v code | p T | a N T | s/n/e/t NAME | f ...
+    Datatype* ReadType(std::istringstream & in)
+    {
+        TypeFactory* types = gArch->types;
+        const std::string t = NextToken(in);
+        if(t == "v")
+            return types->getTypeVoid();
+        if(t == "code")
+            return types->getTypeCode();
+        if(t == "p")
+        {
+            Datatype* target = ReadType(in);
+            return types->getTypePointer(types->getSizeOfPointer(), target, gArch->getDefaultDataSpace()->getWordSize());
+        }
+        if(t == "a")
+        {
+            const int4 n = std::stoi(NextToken(in));
+            Datatype* elem = ReadType(in);
+            return types->getTypeArray(n, elem);
+        }
+        if(t == "s" || t == "n" || t == "e" || t == "t")
+        {
+            const std::string name = NextToken(in);
+            Datatype* found = types->findByName(name);
+            if(found)
+                return found;
+            if(t == "s")
+                return types->getTypeStruct(name);
+            if(t == "n")
+                return types->getTypeUnion(name);
+            if(t == "e")
+                return types->getTypeEnum(name);
+            throw LowlevelError("unknown type " + name);
+        }
+        if(t == "f")
+        {
+            PrototypePieces pieces;
+            ReadPrototype(in, pieces);
+            if(!pieces.model)
+                pieces.model = gArch->defaultfp;
+            return types->getTypeCode(pieces);
+        }
+        const int4 size = t.size() > 1 ? std::stoi(t.substr(1)) : 1;
+        switch(t[0])
+        {
+        case 'i': return Sized(TYPE_INT, size);
+        case 'u': return Sized(TYPE_UINT, size);
+        case 'f': return Sized(TYPE_FLOAT, size);
+        case 'b': return types->getBase(1, TYPE_BOOL);
+        case 'c': return size == 1 ? types->getTypeChar(1) : Sized(TYPE_INT, size);
+        case 'w': return types->getTypeChar(size);
+        case 'x': return Sized(TYPE_UNKNOWN, size);
+        }
+        throw LowlevelError("unknown type code " + t);
+    }
+
+    Datatype* ParseType(const std::string & text)
+    {
+        std::istringstream in(text);
+        return ReadType(in);
+    }
+
+    void DefineTypes()
+    {
+        TypeFactory* types = gArch->types;
+        for(auto & line : gTypeLines)
+        {
+            std::istringstream in(line);
+            std::string command;
+            in >> command;
+            try
+            {
+                if(command == "deftype")
+                {
+                    const std::string kind = NextToken(in), name = NextToken(in);
+                    if(kind == "union")
+                        types->getTypeUnion(name);
+                    else
+                        types->getTypeStruct(name);
+                }
+                else if(command == "defenum")
+                {
+                    const std::string name = NextToken(in);
+                    TypeEnum* e = types->getTypeEnum(name);
+                    std::map<uintb, std::string> values;
+                    std::string key, value;
+                    while(in >> key >> value)
+                        values[std::stoull(value, nullptr, 16)] = key;
+                    types->setEnumValues(values, e);
+                }
+                else if(command == "deftypedef")
+                {
+                    const std::string name = NextToken(in);
+                    Datatype* target = ReadType(in);
+                    if(!types->findByName(name))
+                        types->getTypedef(target, name, 0, 0);
+                }
+                else if(command == "defstruct")
+                {
+                    const std::string name = NextToken(in);
+                    const int4 size = (int4)std::stoul(NextToken(in), nullptr, 16);
+                    const int4 align = (int4)std::stoul(NextToken(in), nullptr, 16);
+                    const int count = std::stoi(NextToken(in));
+                    std::vector<TypeField> fields;
+                    for(int i = 0; i < count; ++i)
+                    {
+                        const int4 offset = (int4)std::stoul(NextToken(in), nullptr, 16);
+                        const std::string fname = NextToken(in);
+                        fields.emplace_back(i, offset, fname, ReadType(in));
+                    }
+                    // the layout is given (Sextant computed it): through the decompiler's own exchange format
+                    Datatype* t = types->findByName(name);
+                    if(!t)
+                        t = types->getTypeStruct(name);
+                    if(!t->isIncomplete())
+                        continue;
+                    std::ostringstream xml;
+                    XmlEncode encoder(xml);
+                    encoder.openElement(ELEM_TYPE);
+                    encoder.writeString(ATTRIB_NAME, name);
+                    encoder.writeUnsignedInteger(ATTRIB_ID, t->getId());
+                    encoder.writeString(ATTRIB_METATYPE, t->getMetatype() == TYPE_UNION ? "union" : "struct");
+                    encoder.writeSignedInteger(ATTRIB_SIZE, size);
+                    encoder.writeSignedInteger(ATTRIB_ALIGNMENT, align);
+                    for(auto & f : fields)
+                        f.encode(encoder);
+                    encoder.closeElement(ELEM_TYPE);
+                    std::istringstream source(xml.str());
+                    XmlDecode decoder(gArch.get());
+                    decoder.ingestStream(source);
+                    types->decodeType(decoder);
+                }
+            }
+            catch(const LowlevelError & e)
+            {
+                std::cerr << "type: " << e.explain << " (" << line << ")\n";
+            }
+        }
+    }
+
+    // the user's prototype for the function at address, if any
+    void ApplyPrototype(Funcdata* fd)
+    {
+        auto it = gProtos.find(fd->getAddress().getOffset());
+        if(it == gProtos.end())
+            return;
+        try
+        {
+            std::istringstream in(it->second);
+            NextToken(in);      // "f"
+            PrototypePieces pieces;
+            ReadPrototype(in, pieces);
+            pieces.name = fd->getName();
+            fd->getFuncProto().setPieces(pieces);
+        }
+        catch(const LowlevelError & e)
+        {
+            std::cerr << "prototype: " << e.explain << "\n";
         }
     }
 
@@ -304,6 +526,9 @@ namespace
         gEntryRegisters.clear();
         gData.clear();
         gConstant.clear();
+        gTypeLines.clear();
+        gProtos.clear();
+        gDataTypes.clear();
         gTarget = target;
         return Build(error);
     }
@@ -322,6 +547,7 @@ namespace
             // read-only memory is constant (Ghidra's "readonly" option)
             gArch->readonlypropagate = true;
             ApplyContexts();
+            DefineTypes();
             AddDataSymbols();
             return true;
         }
@@ -362,6 +588,7 @@ namespace
             if(fd->isProcStarted())
                 fd->clear();
             TrackEntryRegisters(entry);
+            ApplyPrototype(fd);
             fd->followFlow(Address(entry.getSpace(), 0), Address(entry.getSpace(), entry.getSpace()->getHighest()));
             if(fd->hasNoCode())
             {
@@ -528,6 +755,26 @@ int main(int argc, char** argv)
                 name.erase(0, 1);
             gData[std::stoull(a, nullptr, 16)] = DataSymbol{std::stoull(n, nullptr, 16), kind.empty() ? 'u' : kind[0], name};
             gDirty = true;
+            Reply(true, "");
+        }
+        else if(command == "deftype" || command == "defenum" || command == "deftypedef" || command == "defstruct")
+        {
+            gTypeLines.push_back(line);
+            gDirty = true;
+            Reply(true, "");
+        }
+        else if(command == "proto" || command == "gtype")
+        {
+            // proto <address> <f ...>: a function's prototype; gtype <address> <type>: a global's type
+            std::string a, rest;
+            args >> a;
+            std::getline(args, rest);
+            auto & table = command == "proto" ? gProtos : gDataTypes;
+            if(rest.find_first_not_of(' ') == std::string::npos)
+                table.erase(std::stoull(a, nullptr, 16));
+            else
+                table[std::stoull(a, nullptr, 16)] = rest;
+            gDirty = true;     // functions already made keep their prototype: build again
             Reply(true, "");
         }
         else if(command == "constant")

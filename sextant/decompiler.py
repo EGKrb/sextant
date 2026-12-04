@@ -13,6 +13,8 @@ import subprocess
 import sys
 import threading
 
+from . import typesys
+
 
 def _root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -107,8 +109,23 @@ class Decompiler:
         # writable ranges that do not change once the binary is loaded
         for start, size in b.constant:
             self._command(f"constant {start:x} {size:x}")
+        # the types, the prototypes, the types of globals
+        for line in typesys.definitions(p.types):
+            self._command(line)
+        for a in p.prototypes():
+            f = p.prototype(a)
+            if f is not None:
+                self._command(f"proto {a:x} {typesys.encode_func(f)}")
+        globals_ = self._globals()
+        for a in p.data_types():
+            t = p.data_type(a)
+            if t is None:
+                continue
+            self._command(f"gtype {a:x} {typesys.encode(t)}")
+            size, kind, name = globals_.get(a, (0, "u", p.name_of(a) or f"DAT_{a:x}"))
+            globals_[a] = (t.size, "u", name)
         # named globals and strings
-        for a, (size, kind, name) in self._globals().items():
+        for a, (size, kind, name) in globals_.items():
             self._command(f"data {a:x} {size:x} {kind} {name}")
         # Thumb code: ARM's TMode context over each Thumb function (merged when they touch)
         ranges = []

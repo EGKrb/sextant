@@ -18,13 +18,15 @@ petit serveur), [LIEF](https://lief.re) pour les formats de fichiers et Qt (PySi
 | **Formats** | PE (x86, x64, ARM, ARM64), ELF (exécutables, bibliothèques partagées, relocations comme imports), Mach-O (x86-64, ARM64), images brutes à n'importe quelle adresse |
 | **Processeurs** | tous les langages SLEIGH : x86/x64, ARM/Thumb, AArch64, MIPS (32/64, deux boutismes), PowerPC (32/64), RISC-V, SPARC, 68k, AVR, 8051 et d'autres (`sextant --languages`) |
 | **Analyse** | descente récursive depuis les points d'entrée, exports, symboles et tables d'exceptions ; appels terminaux ; fonctions sans retour ; tables de saut ; thunks d'imports ; fonctions Thumb ; delay slots ; retours conditionnels (blocs IT ARM) ; points d'entrée locaux PowerPC64 ; chaînes ASCII et UTF-16 ; références croisées |
-| **Décompilateur** | celui de Ghidra, avec les noms des fonctions, imports, variables globales et chaînes ; constantes lues dans la mémoire en lecture seule et RELRO/GOT ; `t9` (MIPS) et `r12` (PowerPC64) connus à l'entrée |
+| **Types** | déclarations C (struct, union, enum, typedef, pointeurs de fonction, champs de bits, `#pragma pack`, `__attribute__((packed))`) disposées selon le modèle de données du binaire ; typedefs usuels du C et de Windows intégrés ; types sur les données (structures affichées champ par champ dans le listing) et prototypes de fonctions, utilisés tous deux par le décompilateur |
+| **Décompilateur** | celui de Ghidra, avec les noms des fonctions, imports, variables globales et chaînes, vos types et prototypes ; constantes lues dans la mémoire en lecture seule et RELRO/GOT ; `t9` (MIPS) et `r12` (PowerPC64) connus à l'entrée |
 | **Listing** | segments, en-têtes de fonctions, étiquettes, instructions avec les noms dans leurs opérandes, commentaires de références croisées, chaînes, pointeurs, octets non définis |
 | **Graphe** | blocs de base disposés en couches, arêtes orthogonales qui contournent les blocs, branches vraie/fausse en vert/rouge, arêtes arrière sur le côté |
 | **Projet** | noms, commentaires (fin de ligne, répétables, avant, de fonction), fonctions créées/supprimées, prototypes, signets, patchs d'octets ; enregistrés dans `<binaire>.sxdb` (SQLite), seulement dès qu'on modifie quelque chose |
 | **Scripts** | une API Python (`Program`), une console dans la fenêtre, `sextant script` en ligne de commande |
 
-Sextant n'inclut ni débogueur, ni signatures de bibliothèques, ni bibliothèques de types.
+Sextant n'inclut pas encore de débogueur ni de signatures de bibliothèques, et n'a pas de prototypes pour les API
+système au-delà des typedefs usuels.
 
 ## Installation
 
@@ -72,7 +74,8 @@ python -m sextant gui programme.exe
 | `;` / `:` | commentaire / commentaire répétable |
 | `X` | références croisées vers l'élément |
 | `P` / `Suppr` | créer / supprimer une fonction |
-| `Y` | prototype de la fonction |
+| `Y` | type de la donnée ici, ou prototype de la fonction ici |
+| `U` | retirer le type de la donnée ici |
 | `Alt+T` / `Alt+B` | chercher du texte / des octets |
 | `Alt+M` | signet |
 | `Alt+F7` | lancer un script Python |
@@ -89,7 +92,14 @@ python -m sextant decompile programme.exe 0x140001000
 python -m sextant xrefs programme.exe CreateFileW
 python -m sextant rename programme.exe 0x140001000 parse_options
 python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
+python -m sextant types programme.exe --add structs.h
+python -m sextant settype programme.exe 0x140020000 "struct config"
+python -m sextant prototype programme.exe 0x140001000 "int parse_options(int argc, char **argv)"
 ```
+
+Le panneau **Local types** de la fenêtre contient les déclarations C du projet : modifiez-les, *Apply*, puis `Y`
+sur une adresse type la donnée qui s'y trouve (`struct config`, `char[16]`, `DWORD *`) et `Y` dans une fonction
+fixe son prototype.
 
 Python :
 
@@ -101,6 +111,9 @@ for f in p.functions():
     print(hex(f.start), p.name_of(f.start))
 p.set_name(0x140001000, "parse_options")
 p.set_comment(0x140001010, "longueur de l'argument")
+p.add_local_types("struct config { int version; char name[32]; struct config *next; };")
+p.set_data_type(0x140020000, "struct config")
+p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
 for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
     print(kind, p.describe(frm))
@@ -111,6 +124,7 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 - `sextant/loader.py` projette le fichier en segments et relève points d'entrée, symboles, imports et exports.
 - `sextant/disasm.py` décode les instructions avec SLEIGH et lit leur p-code pour les classer (sauts, appels,
   retours, formes conditionnelles) et trouver les adresses qu'elles référencent.
+- `sextant/typesys.py` analyse les déclarations C et dispose les types selon le modèle de données du binaire.
 - `sextant/analysis.py` trouve les fonctions, leurs blocs de base, les références croisées et les chaînes.
 - `sextant/decompiler.py` pilote `sextant-decomp` (`native/decomp_server.cpp`) : l'image, les substituts d'imports,
   les noms, les zones en lecture seule et le contexte du processeur passent par un tube et le décompilateur répond
@@ -129,7 +143,9 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 `tests/samples` contient le même petit programme compilé pour treize cibles (x86, x86-64, ARM, Thumb, AArch64, MIPS
 gros et petit boutiste, PowerPC, PowerPC64, RISC-V 32/64, Mach-O x86-64 et ARM64) par `tests/samples/build.sh`. Les
 tests vérifient sur chacune les fonctions trouvées, les chaînes, le listing et le C décompilé, puis le fichier
-projet, les images brutes, la ligne de commande et la disposition des graphes.
+projet, les images brutes, la ligne de commande et la disposition des graphes. Un second programme avec une liste
+chaînée (x86-64 et ARM) vérifie les types : dispositions selon chaque modèle de données, listing des données typées
+et C décompilé avec les champs de structure.
 
 ## Licences
 

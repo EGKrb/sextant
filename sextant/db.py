@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS functions (address INTEGER PRIMARY KEY, action TEXT N
 CREATE TABLE IF NOT EXISTS prototypes (address INTEGER PRIMARY KEY, decl TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bookmarks (address INTEGER PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS patches (address INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS local_types (id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS data_types (address INTEGER PRIMARY KEY, decl TEXT NOT NULL);
 """
 
 # comment kinds: "eol" (after the instruction), "repeat" (also shown where the address is referenced),
@@ -31,7 +33,7 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches")
+USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches", "local_types", "data_types")
 
 
 class _Empty:
@@ -162,6 +164,29 @@ class Database:
             self._write().execute("INSERT OR REPLACE INTO patches VALUES (?, ?)", (address, data))
         else:
             self._write().execute("DELETE FROM patches WHERE address = ?", (address,))
+        self._write().commit()
+
+    # ------------------------------------------------------------------------------------------ types ---
+    def local_types(self) -> str:
+        """the C declarations of the user's types"""
+        row = next(iter(self.con.execute("SELECT source FROM local_types WHERE id = 1")), None)
+        return row[0] if row else ""
+
+    def set_local_types(self, source: str) -> None:
+        if source.strip():
+            self._write().execute("INSERT OR REPLACE INTO local_types VALUES (1, ?)", (source,))
+        else:
+            self._write().execute("DELETE FROM local_types")
+        self._write().commit()
+
+    def data_types(self) -> dict[int, str]:
+        return dict(self.con.execute("SELECT address, decl FROM data_types"))
+
+    def set_data_type(self, address: int, decl: str | None) -> None:
+        if decl:
+            self._write().execute("INSERT OR REPLACE INTO data_types VALUES (?, ?)", (address, decl))
+        else:
+            self._write().execute("DELETE FROM data_types WHERE address = ?", (address,))
         self._write().commit()
 
     def close(self):

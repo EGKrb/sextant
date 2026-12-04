@@ -10,12 +10,14 @@ import bisect
 import re
 from dataclasses import dataclass
 
+from . import typesys
 from .disasm import Insn
 
 
 @dataclass(slots=True)
 class Row:
-    kind: str          # segment, blank, function, label, insn, string, pointer, bytes, uninit, comment
+    kind: str          # segment, blank, function, label, insn, string, pointer, bytes, uninit, comment,
+                       # struct (a typed structure's head line), typed (a typed value), array
     address: int
     size: int = 0
     value: object = None
@@ -39,7 +41,12 @@ class Listing:
         p, a = self.p, self.p.analysis
         b = p.binary
         comments = p.comments()
-        marks = set(a.insns) | set(a.strings) | set(a.xrefs_to) | set(b.symbols) | set(a.names)
+        typed = {}
+        for addr in p.data_types():
+            t = p.data_type(addr)
+            if t is not None and t.size > 0:
+                typed[addr] = t
+        marks = set(a.insns) | set(a.strings) | set(a.xrefs_to) | set(b.symbols) | set(a.names) | set(typed)
         marks |= {imp.slot for imp in b.imports}
         marks = sorted(x for x in marks if b.is_mapped(x))
         psize = p.proc.pointer_size
@@ -62,6 +69,11 @@ class Listing:
                     name = p.name_of(cursor)
                     if name and cursor not in a.strings:
                         self._add(Row("label", cursor, 0, name))
+                t = typed.get(cursor)
+                if t is not None:
+                    self._typed(cursor, t, "", 0)
+                    cursor += t.size
+                    continue
                 insn = a.insns.get(cursor)
                 if insn is not None:
                     self._add(Row("insn", cursor, insn.length or insn.size, insn))
@@ -96,6 +108,44 @@ class Listing:
                 cursor = stop
             self._add(Row("blank", seg.end))
 
+    MAX_ELEMENTS = 4096      # array elements shown one by one at most
+
+    def _typed(self, address: int, t, name: str, depth: int):
+        """the rows of a typed item: a structure opens on its fields, arrays group their elements"""
+        r = t.resolved
+        if isinstance(r, typesys.Struct):
+            self._add(Row("struct", address, r.size, (t, name, depth)))
+            done = set()
+            for f in r.fields:
+                if f.bits is not None:          # bit fields: their storage unit, once
+                    key = (f.offset, f.type.size)
+                    if key in done:
+                        continue
+                    done.add(key)
+                    names = ", ".join(g.name for g in r.fields if g.bits is not None and g.offset == f.offset)
+                    self._add(Row("typed", address + f.offset, f.type.size, (f.type, names, depth + 1)))
+                    continue
+                if r.union and f is not r.fields[0]:
+                    continue                    # a union shows its first member
+                self._typed(address + f.offset, f.type, f.name, depth + 1)
+            return
+        if isinstance(r, typesys.Array):
+            e = r.elem.resolved
+            if _is_char(e) or isinstance(e, typesys.Prim) and e.meta == "w":
+                self._add(Row("typed", address, r.size, (t, name, depth)))
+                return
+            if isinstance(e, (typesys.Struct, typesys.Array)):
+                for i in range(min(r.count, self.MAX_ELEMENTS)):
+                    self._typed(address + i * r.elem.size, r.elem, f"{name}[{i}]", depth)
+                return
+            per = max(1, 16 // max(r.elem.size, 1)) if not isinstance(e, typesys.Pointer) else 1
+            for i in range(0, min(r.count, self.MAX_ELEMENTS), per):
+                n = min(per, r.count - i)
+                self._add(Row("array", address + i * r.elem.size, n * r.elem.size,
+                              (r.elem, f"{name}[{i}]" if r.count > per else name, depth)))
+            return
+        self._add(Row("typed", address, max(t.size, 1), (t, name, depth)))
+
     def _add(self, row: Row):
         self.rows.append(row)
         self.index.append(row.address)
@@ -103,12 +153,12 @@ class Listing:
     # ------------------------------------------------------------------------------------------ query ---
     def row_of(self, address: int) -> int:
         """the row that shows address (its item, not its labels)"""
-        i = bisect.bisect_right(self.index, address) - 1
-        while i > 0 and self.rows[i].kind in ("blank", "function", "label", "comment") and self.index[i - 1] == address:
-            i -= 1
-        # move to the item row at that address
-        j = max(i, 0)
-        while j + 1 < len(self.rows) and self.index[j + 1] == self.index[j] and self.rows[j].kind in ("blank", "function", "label", "comment", "segment"):
+        i = bisect.bisect_left(self.index, address)
+        if i >= len(self.index) or self.index[i] != address:
+            return max(bisect.bisect_right(self.index, address) - 1, 0)      # inside an item
+        # the first row at that address that shows the item itself (not its labels)
+        j = i
+        while j + 1 < len(self.rows) and self.index[j + 1] == address and                 self.rows[j].kind in ("blank", "function", "label", "comment", "segment"):
             j += 1
         return j
 
@@ -135,6 +185,58 @@ class Listing:
         shown = ", ".join(self.p.describe(a) for a, _ in refs[:self.XREFS_SHOWN])
         more = "..." if len(refs) > self.XREFS_SHOWN else ""
         return f"; {label}: {shown}{more}"
+
+    def _value(self, t, address: int) -> str:
+        """a scalar's value as the listing shows it"""
+        p = self.p
+        b = p.binary
+        r = t.resolved
+        size = max(r.size, 1)
+        raw = b.read(address, size)
+        if len(raw) < size or not p.binary.segment_at(address) or \
+                address - p.binary.segment_at(address).start >= p.binary.segment_at(address).filesize:
+            return "?"
+        order = "big" if b.big_endian else "little"
+        if isinstance(r, typesys.Pointer):
+            v = int.from_bytes(raw, order)
+            name = p.name_of(v) if v and b.is_mapped(v) else None
+            return f"offset {name}" if name else f"{v:X}h"
+        if isinstance(r, typesys.Prim) and r.meta == "f" and size in (4, 8):
+            import struct
+            return repr(struct.unpack((">" if b.big_endian else "<") + ("f" if size == 4 else "d"), raw)[0])
+        signed = isinstance(r, (typesys.Enum,)) or isinstance(r, typesys.Prim) and r.meta in ("i",)
+        v = int.from_bytes(raw, order, signed=signed)
+        if isinstance(r, typesys.Enum):
+            n = r.name_of(v)
+            if n:
+                return n
+        if _is_char(r) and 0x20 <= v < 0x7f:
+            return repr(chr(v))
+        return str(v) if -10 < v < 10 else (f"-{-v:X}h" if v < 0 else f"{v:X}h")
+
+    def _typed_text(self, row: Row) -> str:
+        t, name, depth = row.value
+        indent = "    " * depth
+        lead = f"{indent}{name} " if name and depth else indent
+        a = row.address
+        r = t.resolved
+        if row.kind == "struct":
+            return f"{lead}{t} <...>    ; size {r.size:#x}"
+        kw = {1: "db", 2: "dw", 4: "dd", 8: "dq", 10: "dt", 16: "do"}
+        if row.kind == "array":
+            count = row.size // max(t.size, 1)
+            values = ", ".join(self._value(t, a + i * t.size) for i in range(count))
+            return f"{lead}{kw.get(t.size, 'db')} {values}"
+        if isinstance(r, typesys.Array):           # a character array: its text
+            e = r.elem.resolved
+            raw = self.p.binary.read(a, r.size)
+            if e.size == 2:
+                text = raw.decode("utf-16-be" if self.p.binary.big_endian else "utf-16-le", "replace")
+            else:
+                text = raw.decode("latin-1")
+            text = text.split("\0")[0]
+            return f"{lead}{'du' if e.size == 2 else 'db'} {text!r}, 0    ; {t.c()}"
+        return f"{lead}{kw.get(r.size, 'db')} {self._value(t, a)}    ; {t.c()}"
 
     def text(self, row: Row) -> str:
         p = self.p
@@ -196,6 +298,12 @@ class Listing:
         if k == "bytes":
             data = row.value
             return f"{prefix}  db " + ", ".join(f"{x:02X}h" for x in data) + (f" ; {comment}" if comment else "")
+        if k in ("struct", "typed", "array"):
+            return prefix + "  " + self._typed_text(row) + (f" ; {comment}" if comment else "")
         if k == "uninit":
             return f"{prefix}  db {row.size:X}h dup(?)"
         return prefix
+
+
+def _is_char(t) -> bool:
+    return isinstance(t, typesys.Prim) and (t.meta == "c" or t.size == 1 and t.meta in ("i", "u") and "char" in t.name)

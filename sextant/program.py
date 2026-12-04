@@ -11,7 +11,7 @@ import os
 
 from . import analysis as analysis_mod
 from . import db as db_mod
-from . import disasm, loader
+from . import disasm, loader, typesys
 
 
 class Program:
@@ -27,6 +27,8 @@ class Program:
         self._decompiler = None
         self._listing = None
         self._cache: dict[str, dict] = {}
+        self.types_error: str | None = None       # why the saved declarations did not parse
+        self.types = self._type_library(database.local_types() if database else "")
 
     # ------------------------------------------------------------------------------------------ open ---
     @classmethod
@@ -158,8 +160,86 @@ class Program:
         return self._cached("prototypes", lambda: self.db.prototypes())
 
     def set_prototype(self, address: int, decl: str | None):
+        """a function's C declaration ("int __stdcall f(char *s, int n)"); the decompiler uses it"""
+        if decl:
+            self.types.parse_prototype(decl)          # raises CParseError
         self.db.set_prototype(address, decl)
         self._changed()
+
+    def prototype(self, address: int) -> typesys.Func | None:
+        decl = self.prototypes().get(address)
+        if not decl:
+            return None
+        try:
+            return self.types.parse_prototype(decl)
+        except typesys.CParseError:
+            return None
+
+    # ---------------------------------------------------------------------------------------- types ---
+    def _type_library(self, source: str) -> typesys.TypeLibrary:
+        lib = typesys.TypeLibrary(typesys.DataModel.for_binary(self.binary))
+        if source.strip():
+            try:
+                lib.parse(source)
+            except typesys.CParseError as e:
+                self.types_error = str(e)
+        return lib
+
+    def local_types(self) -> str:
+        """the C declarations of the project's types (struct, union, enum, typedef)"""
+        return self.db.local_types() if self.db else ""
+
+    def set_local_types(self, source: str):
+        """replace the project's types with these declarations (raises CParseError, nothing changed then)"""
+        lib = typesys.TypeLibrary(typesys.DataModel.for_binary(self.binary))
+        lib.parse(source)
+        for a, decl in self.data_types().items():       # what uses the types must still read
+            if lib.lookup(decl).size <= 0:
+                raise typesys.CParseError(f"{decl} (the type of the data at {a:x}) would no longer be defined")
+        self.db.set_local_types(source)
+        self.types = lib
+        self.types_error = None
+        self._changed()
+
+    def add_local_types(self, source: str):
+        """declarations added after the existing ones"""
+        old = self.local_types()
+        self.set_local_types((old.rstrip() + "\n\n" if old.strip() else "") + source.strip() + "\n")
+
+    def parse_type(self, text: str) -> typesys.CType:
+        return self.types.lookup(text)
+
+    def data_types(self) -> dict[int, str]:
+        return self._cached("data_types", lambda: self.db.data_types())
+
+    def data_type(self, address: int) -> typesys.CType | None:
+        decl = self.data_types().get(address)
+        if not decl:
+            return None
+        try:
+            return self.types.lookup(decl)
+        except typesys.CParseError:
+            return None
+
+    def set_data_type(self, address: int, decl: str | None):
+        """the type of the data at address ("struct point", "char[16]", "DWORD *"); None removes it"""
+        if decl:
+            t = self.types.lookup(decl)
+            if t.size <= 0:
+                raise typesys.CParseError(f"{decl}: the type has no size")
+            if not self.binary.is_mapped(address):
+                raise ValueError(f"{address:x} is not mapped")
+        self.db.set_data_type(address, decl)
+        self._changed()
+
+    def data_item(self, address: int):
+        """(start, type) of the typed data that covers address"""
+        for a, decl in self.data_types().items():
+            if a <= address:
+                t = self.data_type(a)
+                if t is not None and address < a + t.size:
+                    return a, t
+        return None
 
     def name_of(self, address: int, auto: bool = True) -> str | None:
         """the name at address: the user's, a function's, a symbol, an import slot, a string; with auto, the

@@ -21,7 +21,7 @@ import os
 import runpy
 import sys
 
-from . import loader
+from . import loader, typesys
 from .program import Program
 
 
@@ -70,6 +70,11 @@ def main(argv=None):
     command("xrefs", (["where"], {}), help="the references to an address")
     command("rename", (["where"], {}), (["name"], {}), help="name an address (saved in the project)")
     command("comment", (["where"], {}), (["text"], {}), help="comment an address (saved in the project)")
+    command("types", (["--set"], {"metavar": "HEADER", "help": "replace the project's types with this C file"}),
+            (["--add"], {"metavar": "HEADER", "help": "add the declarations of this C file"}),
+            help="the project's C types (struct, union, enum, typedef)")
+    command("settype", (["where"], {}), (["type"], {}), help="the type of the data at an address (\"\" removes it)")
+    command("prototype", (["where"], {}), (["decl"], {}), help="a function's C prototype (\"\" removes it)")
     command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
             help="run a Python script with `program` (the opened binary)")
     command("gui", help="open the window")
@@ -132,6 +137,25 @@ def main(argv=None):
             p.set_name(parse_where(p, args.where), args.name)
         elif c == "comment":
             p.set_comment(parse_where(p, args.where), args.text)
+        elif c == "types":
+            if args.set or args.add:
+                with open(args.set or args.add, encoding="utf-8", errors="replace") as f:
+                    source = f.read()
+                (p.set_local_types if args.set else p.add_local_types)(source)
+            for t in p.types.user_types():
+                if isinstance(t, typesys.Struct) and t.complete and not t.anonymous:
+                    print(t.definition())
+                elif isinstance(t, typesys.Enum) and not t.anonymous:
+                    print(f"enum {t.tag} {{ " + ", ".join(f"{k} = {v}" for k, v in t.values.items()) + " };")
+                elif isinstance(t, typesys.Typedef):
+                    print(f"typedef {t.target.c(t.name)};")
+        elif c == "settype":
+            p.set_data_type(parse_where(p, args.where), args.type or None)
+        elif c == "prototype":
+            f = p.function_at(parse_where(p, args.where))
+            if f is None:
+                raise SystemExit(f"{args.where}: not in a function")
+            p.set_prototype(f.start, args.decl or None)
         elif c == "script":
             sys.argv = [args.script] + list(args.args or [])
             import sextant

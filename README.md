@@ -18,13 +18,15 @@ and Qt (PySide6) for the window.
 | **Formats** | PE (x86, x64, ARM, ARM64), ELF (executables, shared objects, relocations as imports), Mach-O (x86-64, ARM64), raw images at any address |
 | **Processors** | every SLEIGH language: x86/x64, ARM/Thumb, AArch64, MIPS (32/64, both endiannesses), PowerPC (32/64), RISC-V, SPARC, 68k, AVR, 8051 and more (`sextant --languages`) |
 | **Analysis** | recursive descent from entry points, exports, symbols and exception tables; tail calls; no-return functions; jump tables; import thunks; Thumb functions; delay slots; conditional returns (ARM IT blocks); PowerPC64 local entry points; ASCII and UTF-16 strings; cross-references |
-| **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
+| **Types** | C declarations (struct, union, enum, typedef, function pointers, bit fields, `#pragma pack`, `__attribute__((packed))`) laid out for the binary's data model; the usual C and Windows typedefs built in; types on data (structures shown field by field in the listing) and function prototypes, both used by the decompiler |
+| **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings, your types and prototypes; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, prototypes, bookmarks, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
 | **Scripting** | a Python API (`Program`), a console in the window, `sextant script` from the command line |
 
-Sextant does not include a debugger, library signatures or type libraries.
+Sextant does not include a debugger or library signatures yet, and has no prototypes for system APIs beyond the
+common typedefs.
 
 ## Installing
 
@@ -72,7 +74,8 @@ python -m sextant gui program.exe
 | `;` / `:` | comment / repeatable comment |
 | `X` | cross-references to the item |
 | `P` / `Del` | create / delete a function |
-| `Y` | function prototype |
+| `Y` | type of the data here, or prototype of the function here |
+| `U` | remove the type of the data here |
 | `Alt+T` / `Alt+B` | search text / bytes |
 | `Alt+M` | bookmark |
 | `Alt+F7` | run a Python script |
@@ -89,7 +92,13 @@ python -m sextant decompile program.exe 0x140001000
 python -m sextant xrefs program.exe CreateFileW
 python -m sextant rename program.exe 0x140001000 parse_options
 python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
+python -m sextant types program.exe --add structs.h
+python -m sextant settype program.exe 0x140020000 "struct config"
+python -m sextant prototype program.exe 0x140001000 "int parse_options(int argc, char **argv)"
 ```
+
+The **Local types** panel of the window holds the project's C declarations: edit them, *Apply*, then `Y` on an
+address types the data there (`struct config`, `char[16]`, `DWORD *`) and `Y` in a function sets its prototype.
 
 Python:
 
@@ -101,6 +110,9 @@ for f in p.functions():
     print(hex(f.start), p.name_of(f.start))
 p.set_name(0x140001000, "parse_options")
 p.set_comment(0x140001010, "length of the argument")
+p.add_local_types("struct config { int version; char name[32]; struct config *next; };")
+p.set_data_type(0x140020000, "struct config")
+p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
 for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
     print(kind, p.describe(frm))
@@ -111,6 +123,7 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 - `sextant/loader.py` maps the file into segments and collects entry points, symbols, imports and exports.
 - `sextant/disasm.py` decodes instructions with SLEIGH and reads their p-code to classify them (jumps, calls,
   returns, conditional forms) and to find the addresses they reference.
+- `sextant/typesys.py` parses C declarations and lays the types out for the binary's data model.
 - `sextant/analysis.py` finds the functions, their basic blocks, the cross-references and the strings.
 - `sextant/decompiler.py` drives `sextant-decomp` (`native/decomp_server.cpp`): the image, the import stand-ins, the
   names, the read-only ranges and the processor context are sent over a pipe and the decompiler answers with C.
@@ -128,7 +141,8 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 `tests/samples` holds the same small program built for thirteen targets (x86, x86-64, ARM, Thumb, AArch64, MIPS
 big and little endian, PowerPC, PowerPC64, RISC-V 32/64, Mach-O x86-64 and ARM64) by `tests/samples/build.sh`. The
 tests check the functions found, the strings, the listing and the decompiled C on each of them, the project file,
-raw images, the command line and the graph layout.
+raw images, the command line and the graph layout. A second program with a linked list (x86-64 and ARM) checks
+the types: layouts for each data model, the listing of typed data and the decompiled C with structure fields.
 
 ## Licences
 

@@ -10,8 +10,8 @@ jobs:
   windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Python packages
@@ -23,7 +23,7 @@ jobs:
         run: python -m pytest -q
       - name: Release archive
         run: python tools/make_release.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: sextant-win64
           path: dist/*.zip

@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayo
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog, QStackedWidget, QTabWidget,
                                QVBoxLayout, QWidget)
 
-from .. import __version__, loader
+from .. import __version__, loader, typesys
 from ..program import Program
 from .dialogs import XrefsDialog, ask_address, ask_text
+from .types_view import LocalTypesView
 from .views import GraphView, HexView, ListingView, PseudocodeView, Table, mono
 
 
@@ -127,7 +128,10 @@ class MainWindow(QMainWindow):
         self.d_imports = self._dock("Imports", self.imports, Qt.BottomDockWidgetArea)
         self.d_exports = self._dock("Exports", self.exports, Qt.BottomDockWidgetArea)
         self.d_segments = self._dock("Segments", self.segments, Qt.BottomDockWidgetArea)
-        for d in (self.d_strings, self.d_imports, self.d_exports, self.d_segments):
+        self.local_types = LocalTypesView()
+        self.local_types.changed.connect(self.refresh)
+        self.d_types = self._dock("Local types", self.local_types, Qt.BottomDockWidgetArea)
+        for d in (self.d_strings, self.d_imports, self.d_exports, self.d_segments, self.d_types):
             self.tabifyDockWidget(self.d_output, d)
         self.d_output.raise_()
         self.resizeDocks([self.d_functions], [330], Qt.Horizontal)
@@ -158,7 +162,8 @@ class MainWindow(QMainWindow):
         self._act(e, "Function comment", lambda: self.comment("func"))
         self._act(e, "&Create function", self.create_function, "P")
         self._act(e, "&Delete function", self.delete_function, "Del")
-        self._act(e, "Set function &prototype", self.set_prototype, "Y")
+        self._act(e, "Set &type / prototype", self.set_type, "Y")
+        self._act(e, "Undefine data type", self.undefine, "U")
         self._act(e, "&Patch bytes...", self.patch_bytes)
         self._act(e, "&Bookmark", self.bookmark, "Alt+M")
         j = m.addMenu("&Jump")
@@ -174,7 +179,8 @@ class MainWindow(QMainWindow):
         self._act(v, "Listing / &graph", self.toggle_graph, "Space")
         self._act(v, "&Pseudocode", self.pseudocode, "F5")
         self._act(v, "&Hex", lambda: self.tabs and self.tabs.setCurrentIndex(2))
-        for d in (self.d_functions, self.d_output, self.d_strings, self.d_imports, self.d_exports, self.d_segments):
+        for d in (self.d_functions, self.d_output, self.d_strings, self.d_imports, self.d_exports, self.d_segments,
+                  self.d_types):
             v.addAction(d.toggleViewAction())
         h = m.addMenu("&Help")
         self._act(h, "&About", lambda: QMessageBox.about(self, "Sextant", f"Sextant {__version__}\nDisassembler and "
@@ -251,6 +257,7 @@ class MainWindow(QMainWindow):
             v.navigate.connect(self.jump)
         self.listing.addressChanged.connect(self._moved)
         self.fill_tables()
+        self.local_types.set_program(p)
         self.console.log(f"{b.format} {b.language} ({b.compiler}), {len(p.analysis.functions)} functions, "
                          f"{len(p.analysis.insns)} instructions, {len(p.analysis.strings)} strings")
         self.history, self.future = [], []
@@ -400,16 +407,45 @@ class MainWindow(QMainWindow):
             self.program.delete_function(self.current)
             self.refresh()
 
-    def set_prototype(self):
+    def set_type(self):
+        """Y: the prototype of the function here, or the type of the data here"""
         p = self.program
         if not p or self.current is None:
             return
         f = p.function_at(self.current)
-        if not f:
+        if f and (self.current in p.analysis.insns or self.tabs.currentWidget() is self.pseudo):
+            decl = ask_text(self, "Prototype", f"Prototype of {p.name_of(f.start)}:",
+                            p.prototypes().get(f.start, ""))
+            if decl is None:
+                return
+            try:
+                p.set_prototype(f.start, decl or None)
+            except typesys.CParseError as e:
+                QMessageBox.warning(self, "Prototype", str(e))
+                return
+        else:
+            item = p.data_item(self.current)
+            address = item[0] if item else self.current
+            decl = ask_text(self, "Type", f"Type of the data at {p.describe(address) or hex(address)}"
+                            " (struct point, char[16], DWORD *...):", p.data_types().get(address, ""))
+            if decl is None:
+                return
+            try:
+                p.set_data_type(address, decl or None)
+            except (typesys.CParseError, ValueError) as e:
+                QMessageBox.warning(self, "Type", str(e))
+                return
+        self.refresh()
+        if self.tabs.currentWidget() is self.pseudo:
+            self.pseudocode()
+
+    def undefine(self):
+        p = self.program
+        if not p or self.current is None:
             return
-        decl = ask_text(self, "Prototype", f"Prototype of {p.name_of(f.start)}:", p.prototypes().get(f.start, ""))
-        if decl is not None:
-            p.set_prototype(f.start, decl or None)
+        item = p.data_item(self.current)
+        if item:
+            p.set_data_type(item[0], None)
             self.refresh()
 
     def patch_bytes(self):

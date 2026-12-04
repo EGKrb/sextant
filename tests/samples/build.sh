@@ -20,3 +20,9 @@ for t in x86_64-linux-gnu i386-linux-gnu aarch64-linux-gnu; do
     "$CLANG" --target=$t $FLAGS -fno-builtin -static -Wl,-e,_start -o siglib-a-$t.elf src/sigs/main_a.c src/sigs/lib.c
     "$CLANG" --target=$t $FLAGS -fno-builtin -static -Wl,-e,_start -s -o siglib-b-$t.elf src/sigs/main_b.c src/sigs/lib.c
 done
+# the debugger's Windows programs (no C library, no imports)
+for t in x86_64 i686; do
+    "$CLANG" --target=$t-pc-windows-msvc -O1 -ffreestanding -nostdlib -fuse-ld=lld -fno-stack-protector \
+        -Wl,/entry:start -Wl,/subsystem:console -o dbgtest-$t.exe src/dbgtest.c
+    rm -f dbgtest-$t.lib
+done

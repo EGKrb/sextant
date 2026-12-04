@@ -84,6 +84,14 @@ def main(argv=None):
     mk.add_argument("--name", default="", help="the library's name (shown on the functions found)")
     mk.add_argument("--prefix", action="append", help="only the functions whose names start with this")
     mk.add_argument("--add", action="store_true", help="add to the signatures already in the output file")
+    command("debug", (["--break", "-b"], {"action": "append", "default": [], "metavar": "WHERE",
+                                           "help": "a breakpoint (name or address in the file); repeatable"}),
+            (["--hw"], {"action": "append", "default": [], "metavar": "KIND:WHERE[:SIZE]",
+                        "help": "a hardware breakpoint: x, w or rw (x:main, w:counter:4)"}),
+            (["--regs"], {"action": "store_true", "help": "print the registers at each stop"}),
+            (["--max"], {"type": int, "default": 100, "help": "stop after this many breakpoint hits"}),
+            (["--args"], {"nargs": argparse.REMAINDER, "default": [], "help": "the program's arguments"}),
+            help="run a Windows program under the debugger, printing each stop")
     command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
             help="run a Python script with `program` (the opened binary)")
     command("gui", help="open the window")
@@ -188,6 +196,32 @@ def main(argv=None):
                 for a, name in sorted(found.items()):
                     print(f"{a:#x}  {name}")
                 print(f"{path}: {len(found)} function(s) recognized")
+        elif c == "debug":
+            from .debugger import Debugger
+            d = Debugger.launch(b.path, args.args, new_console=False)
+            delta = d.base - b.base
+            for w in args.__dict__["break"] + [x for x, _ in p.breakpoints().items()]:
+                a = parse_where(p, w) if isinstance(w, str) else w
+                d.add_breakpoint(a + delta)
+            for spec in args.hw:
+                kind, where, *size = spec.split(":")
+                d.add_breakpoint(parse_where(p, where) + delta, hardware=kind, size=int(size[0]) if size else 1)
+
+            def show(ev):
+                ip = d.ip() if not d.exited else 0
+                where = p.describe(ip - delta) if ip and b.is_mapped(ip - delta) else d.describe(ip)
+                print(f"{ev}  {where}" if not d.exited else str(ev))
+                if args.regs and not d.exited:
+                    regs = d.registers()
+                    print("  " + "  ".join(f"{k}={v:x}" for k, v in regs.items()))
+            show(d.last)
+            hits = 0
+            while not d.exited and hits < args.max:
+                ev = d.cont()
+                show(ev)
+                hits += 1
+            if not d.exited:
+                d.kill()
         elif c == "script":
             sys.argv = [args.script] + list(args.args or [])
             import sextant

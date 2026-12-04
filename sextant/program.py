@@ -175,6 +175,18 @@ class Program:
         except typesys.CParseError:
             return None
 
+    # ---------------------------------------------------------------------------------- breakpoints ---
+    def breakpoints(self) -> dict[int, tuple[str, int]]:
+        """the project's breakpoints: address (in the file's address space) -> (kind, size)"""
+        return self._cached("breakpoints", lambda: self.db.breakpoints())
+
+    def set_breakpoint(self, address: int, kind: str | None = "sw", size: int = 1):
+        """kind: "sw" (int3), "x" (hardware execute), "w" / "rw" (hardware write / access); None removes it"""
+        if kind not in (None, "sw", "x", "w", "rw"):
+            raise ValueError(f"breakpoint kind {kind}")
+        self.db.set_breakpoint(address, kind, size)
+        self._cache.pop("breakpoints", None)
+
     # ----------------------------------------------------------------------------------- signatures ---
     def apply_signatures(self, sigs, rename: bool = True) -> dict[int, str]:
         """name the functions that signatures recognize (sigs: a SignatureSet or a .sxsig path); their

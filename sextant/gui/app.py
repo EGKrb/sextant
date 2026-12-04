@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayo
 from .. import __version__, loader, typesys
 from ..program import Program
 from .dialogs import XrefsDialog, ask_address, ask_text
+from .debug_view import BREAKPOINT_COLOR, IP_COLOR, IP_ON_BREAKPOINT, DebugController
 from .types_view import LocalTypesView
 from .views import GraphView, HexView, ListingView, PseudocodeView, Table, mono
 
@@ -101,6 +102,7 @@ class MainWindow(QMainWindow):
         self.console = Console(self)
         self._docks()
         self._actions()
+        self.update_debug_actions()
         self.status = QLabel()
         self.statusBar().addWidget(self.status, 1)
         self.setCentralWidget(QLabel("File > Open (Ctrl+O), or drop a file here", alignment=Qt.AlignCenter))
@@ -133,6 +135,17 @@ class MainWindow(QMainWindow):
         self.d_types = self._dock("Local types", self.local_types, Qt.BottomDockWidgetArea)
         for d in (self.d_strings, self.d_imports, self.d_exports, self.d_segments, self.d_types):
             self.tabifyDockWidget(self.d_output, d)
+        # the debugger's panels, on the right
+        self.debug = DebugController(self)
+        self.d_registers = self._dock("Registers", self.debug.registers, Qt.RightDockWidgetArea)
+        self.d_stack = self._dock("Stack", self.debug.stack, Qt.RightDockWidgetArea)
+        self.d_modules = self._dock("Modules", self.debug.modules, Qt.RightDockWidgetArea)
+        self.d_threads = self._dock("Threads", self.debug.threads, Qt.RightDockWidgetArea)
+        self.tabifyDockWidget(self.d_stack, self.d_modules)
+        self.tabifyDockWidget(self.d_stack, self.d_threads)
+        self.d_stack.raise_()
+        for d in (self.d_registers, self.d_stack, self.d_modules, self.d_threads):
+            d.hide()
         self.d_output.raise_()
         self.resizeDocks([self.d_functions], [330], Qt.Horizontal)
         self.resizeDocks([self.d_output], [230], Qt.Vertical)
@@ -184,6 +197,21 @@ class MainWindow(QMainWindow):
         for d in (self.d_functions, self.d_output, self.d_strings, self.d_imports, self.d_exports, self.d_segments,
                   self.d_types):
             v.addAction(d.toggleViewAction())
+        d = m.addMenu("&Debugger")
+        self.a_start = self._act(d, "&Start / continue", self._debug_start, "F9")
+        self.a_pause = self._act(d, "&Pause", lambda: self.debug.pause())
+        self.a_stop = self._act(d, "&Terminate", lambda: self.debug.terminate(), "Ctrl+F2")
+        d.addSeparator()
+        self.a_into = self._act(d, "Step &into", lambda: self.debug.command("into"), "F7")
+        self.a_over = self._act(d, "Step &over", lambda: self.debug.command("over"), "F8")
+        self.a_to = self._act(d, "&Run to cursor", lambda: self.debug.run_to_cursor(), "F4")
+        d.addSeparator()
+        self._act(d, "Toggle &breakpoint", lambda: self.debug.toggle_breakpoint(), "F2")
+        self._act(d, "&Hardware breakpoint...", lambda: self.debug.hardware_breakpoint())
+        d.addSeparator()
+        self._act(d, "&Arguments...", lambda: self.debug.set_arguments())
+        self.a_attach = self._act(d, "Attac&h to process...", self._debug_attach)
+        self.a_detach = self._act(d, "&Detach", lambda: self.debug.detach())
         h = m.addMenu("&Help")
         self._act(h, "&About", lambda: QMessageBox.about(self, "Sextant", f"Sextant {__version__}\nDisassembler and "
                   "decompiler: Ghidra's SLEIGH processors (pypcode) and decompiler (Apache-2.0), LIEF, Qt."))
@@ -236,6 +264,8 @@ class MainWindow(QMainWindow):
         self._thread.start()
 
     def set_program(self, p: Program):
+        if self.debug.active:
+            self.debug.terminate()
         if self.program:
             self.program.close()
         self.program = p
@@ -264,6 +294,7 @@ class MainWindow(QMainWindow):
                          f"{len(p.analysis.insns)} instructions, {len(p.analysis.strings)} strings")
         self.history, self.future = [], []
         self.jump(b.entries[0][0] if b.entries else b.segments[0].start, record=False)
+        self.set_debug_marks(None)
 
     def _size_docks(self):
         self.resizeDocks([self.d_functions], [max(300, self.width() // 5)], Qt.Horizontal)
@@ -587,7 +618,41 @@ class MainWindow(QMainWindow):
         sigs.save(path)
         self.console.log(f"{path}: {len(sigs)} signatures")
 
+    # -------------------------------------------------------------------------------------- debugger ---
+    def _show_debug_docks(self):
+        for d in (self.d_registers, self.d_stack, self.d_modules, self.d_threads):
+            d.show()
+        self.d_stack.raise_()
+        self.resizeDocks([self.d_registers], [max(360, self.width() // 4)], Qt.Horizontal)
+
+    def _debug_start(self):
+        self._show_debug_docks()
+        self.debug.start()
+
+    def _debug_attach(self):
+        self._show_debug_docks()
+        self.debug.attach()
+
+    def set_debug_marks(self, ip: int | None):
+        """breakpoints and the debugger's position in the listing"""
+        if not self.program or not hasattr(self, "listing"):
+            return
+        marks = {a: BREAKPOINT_COLOR for a in self.program.breakpoints()}
+        if ip is not None:
+            marks[ip] = IP_ON_BREAKPOINT if ip in marks else IP_COLOR
+        self.listing.set_marks(marks)
+
+    def update_debug_actions(self):
+        active, running = self.debug.active, self.debug.running
+        self.a_pause.setEnabled(active and running)
+        self.a_stop.setEnabled(active)
+        for a in (self.a_into, self.a_over, self.a_to):
+            a.setEnabled(active and not running)
+        self.a_attach.setEnabled(not active)
+        self.a_detach.setEnabled(active and not running and bool(self.debug.dbg and self.debug.dbg.attached))
+
     def closeEvent(self, e):
+        self.debug.shutdown()
         if self.program:
             self.program.close()
         super().closeEvent(e)

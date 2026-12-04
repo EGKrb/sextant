@@ -34,6 +34,12 @@ class ListingModel(QAbstractListModel):
         self.program = program
         self.listing = program.listing()
         self._cache: dict[int, str] = {}
+        self.marks: dict[int, str] = {}       # address -> background colour (breakpoints, the debugger's position)
+
+    def set_marks(self, marks: dict[int, str]):
+        self.marks = marks
+        if self.listing.rows:
+            self.dataChanged.emit(self.index(0), self.index(len(self.listing.rows) - 1), [Qt.BackgroundRole])
 
     def reload(self):
         self.beginResetModel()
@@ -61,6 +67,11 @@ class ListingModel(QAbstractListModel):
             return self.text(index.row())
         if role == Qt.ForegroundRole:
             return QBrush(QColor(COLORS.get(row.kind, "#000000")))
+        if role == Qt.BackgroundRole and self.marks and row.kind in ("insn", "typed", "struct", "array", "bytes",
+                                                                    "string", "pointer"):
+            color = self.marks.get(row.address)
+            if color:
+                return QBrush(QColor(color))
         return None
 
 
@@ -70,6 +81,13 @@ class LineDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         size = super().sizeHint(option, index)
         return QSize(size.width(), option.fontMetrics.height() + 2)
+
+    def paint(self, painter, option, index):
+        # the model's background (breakpoints, the debugger's position): style sheets would hide it
+        brush = index.data(Qt.BackgroundRole)
+        if brush is not None:
+            painter.fillRect(option.rect, brush)
+        super().paint(painter, option, index)
 
 
 class ListingView(QListView):
@@ -90,6 +108,9 @@ class ListingView(QListView):
                            "QListView::item:selected { background: #c8d8f0; color: black; }")
         self.setSpacing(0)
         self.setItemDelegate(LineDelegate(self))
+
+    def set_marks(self, marks: dict[int, str]):
+        self.model_.set_marks(marks)
 
     def reload(self):
         a = self.current_address()
@@ -386,6 +407,11 @@ class Table(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.filter)
         lay.addWidget(self.view)
+
+    def keep_order(self):
+        """rows stay in the order given (registers, stack)"""
+        self.view.setSortingEnabled(False)
+        self.proxy.sort(-1)
 
     def set_rows(self, rows: list[tuple[int, list]]):
         self.model_.setRowCount(0)

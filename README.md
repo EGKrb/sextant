@@ -24,10 +24,11 @@ and Qt (PySide6) for the window.
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, prototypes, bookmarks, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
+| **Debugger** | Windows programs, 64-bit and 32-bit (WOW64): launch or attach, breakpoints (int3, and hardware on execution, write or access), step into, step over, run to cursor, registers (editable), stack, modules, threads, memory; the listing follows the process (ASLR handled) and keeps the breakpoints in the project |
 | **Scripting** | a Python API (`Program`), a console in the window, `sextant script` from the command line |
 
-Sextant does not include a debugger yet, ships no ready-made signature files (you make them from your own
-binaries) and has no prototypes for system APIs beyond the common typedefs.
+Sextant ships no ready-made signature files (you make them from your own binaries), has no prototypes for system
+APIs beyond the common typedefs, and debugs Windows programs only (no remote or Linux debugging).
 
 ## Installing
 
@@ -80,6 +81,10 @@ python -m sextant gui program.exe
 | `Alt+T` / `Alt+B` | search text / bytes |
 | `Alt+M` | bookmark |
 | `Alt+F7` | run a Python script |
+| `F9` | start the program under the debugger / continue |
+| `F2` | breakpoint here (Debugger menu: hardware breakpoints) |
+| `F7` / `F8` / `F4` | step into / step over / run to cursor |
+| `Ctrl+F2` | terminate the process |
 
 Double-clicking a name in the listing, the graph or the pseudocode follows it.
 
@@ -95,6 +100,7 @@ python -m sextant rename program.exe 0x140001000 parse_options
 python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
 python -m sextant sigmake zlib.sxsig zlib-with-symbols.dll --name zlib
 python -m sextant sigapply stripped.exe zlib.sxsig
+python -m sextant debug program.exe -b parse_options --hw w:0x140020000:4 --regs
 python -m sextant types program.exe --add structs.h
 python -m sextant settype program.exe 0x140020000 "struct config"
 python -m sextant prototype program.exe 0x140001000 "int parse_options(int argc, char **argv)"
@@ -119,6 +125,14 @@ p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
 for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
     print(kind, p.describe(frm))
+
+from sextant.debugger import Debugger
+d = Debugger.launch("program.exe")              # stops at the entry point
+delta = d.base - p.binary.base                  # where the system loaded it
+d.add_breakpoint(0x140001000 + delta)
+print(d.cont(), d.registers()["rcx"])
+d.step_over()
+d.kill()
 ```
 
 ## How it works
@@ -133,6 +147,7 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
   names, the read-only ranges and the processor context are sent over a pipe and the decompiler answers with C.
 - `sextant/program.py` puts them together with the project database (`sextant/db.py`); the analysis itself is
   recomputed at each opening (it takes seconds) and only your changes are stored.
+- `sextant/debugger.py` is the debugger, on the Win32 debugging API.
 - `sextant/gui/` is the window; `sextant/gui/layout.py` lays the graphs out.
 
 ## Tests
@@ -148,7 +163,7 @@ tests check the functions found, the strings, the listing and the decompiled C o
 raw images, the command line and the graph layout. A second program with a linked list (x86-64 and ARM) checks
 the types: layouts for each data model, the listing of typed data and the decompiled C with structure fields. A
 small library linked into two programs (one with symbols, one stripped; x86-64, i386, AArch64) checks the
-signatures.
+signatures, and a Windows program without C library (x64 and 32-bit) the debugger.
 
 ## Licences
 

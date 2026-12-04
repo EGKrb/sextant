@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (address INTEGER PRIMARY KEY, text TEXT NOT
 CREATE TABLE IF NOT EXISTS patches (address INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS local_types (id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS data_types (address INTEGER PRIMARY KEY, decl TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS breakpoints (address INTEGER PRIMARY KEY, kind TEXT NOT NULL, size INTEGER DEFAULT 1);
 """
 
 # comment kinds: "eol" (after the instruction), "repeat" (also shown where the address is referenced),
@@ -33,7 +34,7 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches", "local_types", "data_types")
+USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches", "local_types", "data_types", "breakpoints")
 
 
 class _Empty:
@@ -187,6 +188,18 @@ class Database:
             self._write().execute("INSERT OR REPLACE INTO data_types VALUES (?, ?)", (address, decl))
         else:
             self._write().execute("DELETE FROM data_types WHERE address = ?", (address,))
+        self._write().commit()
+
+    # ------------------------------------------------------------------------------------ breakpoints ---
+    def breakpoints(self) -> dict[int, tuple[str, int]]:
+        """address -> (kind: "sw", "x", "w", "rw"; size)"""
+        return {a: (k, n) for a, k, n in self.con.execute("SELECT address, kind, size FROM breakpoints")}
+
+    def set_breakpoint(self, address: int, kind: str | None, size: int = 1) -> None:
+        if kind:
+            self._write().execute("INSERT OR REPLACE INTO breakpoints VALUES (?, ?, ?)", (address, kind, size))
+        else:
+            self._write().execute("DELETE FROM breakpoints WHERE address = ?", (address,))
         self._write().commit()
 
     def close(self):

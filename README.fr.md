@@ -24,10 +24,12 @@ petit serveur), [LIEF](https://lief.re) pour les formats de fichiers et Qt (PySi
 | **Listing** | segments, en-têtes de fonctions, étiquettes, instructions avec les noms dans leurs opérandes, commentaires de références croisées, chaînes, pointeurs, octets non définis |
 | **Graphe** | blocs de base disposés en couches, arêtes orthogonales qui contournent les blocs, branches vraie/fausse en vert/rouge, arêtes arrière sur le côté |
 | **Projet** | noms, commentaires (fin de ligne, répétables, avant, de fonction), fonctions créées/supprimées, prototypes, signets, patchs d'octets ; enregistrés dans `<binaire>.sxdb` (SQLite), seulement dès qu'on modifie quelque chose |
+| **Débogueur** | programmes Windows 64 et 32 bits (WOW64) : lancement ou attache, points d'arrêt (int3, et matériels sur exécution, écriture ou accès), step into, step over, exécution jusqu'au curseur, registres (modifiables), pile, modules, threads, mémoire ; le listing suit le processus (ASLR pris en compte) et garde les points d'arrêt dans le projet |
 | **Scripts** | une API Python (`Program`), une console dans la fenêtre, `sextant script` en ligne de commande |
 
-Sextant n'inclut pas encore de débogueur, ne fournit pas de fichiers de signatures tout faits (vous les produisez à
-partir de vos propres binaires) et n'a pas de prototypes pour les API système au-delà des typedefs usuels.
+Sextant ne fournit pas de fichiers de signatures tout faits (vous les produisez à partir de vos propres binaires),
+n'a pas de prototypes pour les API système au-delà des typedefs usuels, et ne débogue que des programmes Windows
+(pas de débogage distant ni Linux).
 
 ## Installation
 
@@ -80,6 +82,10 @@ python -m sextant gui programme.exe
 | `Alt+T` / `Alt+B` | chercher du texte / des octets |
 | `Alt+M` | signet |
 | `Alt+F7` | lancer un script Python |
+| `F9` | lancer le programme sous le débogueur / continuer |
+| `F2` | point d'arrêt ici (menu Debugger : points d'arrêt matériels) |
+| `F7` / `F8` / `F4` | step into / step over / exécuter jusqu'au curseur |
+| `Ctrl+F2` | terminer le processus |
 
 Un double-clic sur un nom dans le listing, le graphe ou le pseudo-code le suit.
 
@@ -95,6 +101,7 @@ python -m sextant rename programme.exe 0x140001000 parse_options
 python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
 python -m sextant sigmake zlib.sxsig zlib-avec-symboles.dll --name zlib
 python -m sextant sigapply sans-symboles.exe zlib.sxsig
+python -m sextant debug programme.exe -b parse_options --hw w:0x140020000:4 --regs
 python -m sextant types programme.exe --add structs.h
 python -m sextant settype programme.exe 0x140020000 "struct config"
 python -m sextant prototype programme.exe 0x140001000 "int parse_options(int argc, char **argv)"
@@ -120,6 +127,14 @@ p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
 for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
     print(kind, p.describe(frm))
+
+from sextant.debugger import Debugger
+d = Debugger.launch("programme.exe")            # s'arrête au point d'entrée
+delta = d.base - p.binary.base                  # là où le système l'a chargé
+d.add_breakpoint(0x140001000 + delta)
+print(d.cont(), d.registers()["rcx"])
+d.step_over()
+d.kill()
 ```
 
 ## Fonctionnement
@@ -135,6 +150,7 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
   en C.
 - `sextant/program.py` assemble le tout avec la base du projet (`sextant/db.py`) ; l'analyse est refaite à chaque
   ouverture (quelques secondes) et seules vos modifications sont stockées.
+- `sextant/debugger.py` est le débogueur, sur l'API de débogage Win32.
 - `sextant/gui/` est la fenêtre ; `sextant/gui/layout.py` dispose les graphes.
 
 ## Tests
@@ -150,7 +166,8 @@ tests vérifient sur chacune les fonctions trouvées, les chaînes, le listing e
 projet, les images brutes, la ligne de commande et la disposition des graphes. Un second programme avec une liste
 chaînée (x86-64 et ARM) vérifie les types : dispositions selon chaque modèle de données, listing des données typées
 et C décompilé avec les champs de structure. Une petite bibliothèque liée dans deux programmes (l'un avec symboles,
-l'autre sans ; x86-64, i386, AArch64) vérifie les signatures.
+l'autre sans ; x86-64, i386, AArch64) vérifie les signatures, et un programme Windows sans bibliothèque C (x64 et
+32 bits) le débogueur.
 
 ## Licences
 

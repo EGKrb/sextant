@@ -18,7 +18,7 @@ if (-not $Makensis) {
     if (-not $Makensis) { $Makensis = 'makensis' }
 }
 $out = "$root\dist\sextant-$version-setup.exe"
-& $Makensis /V2 "/DVERSION=$version" "/DSOURCE=$root\dist\pyinstaller\Sextant" "/DOUTFILE=$out" `
+& $Makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSOURCE=$root\dist\pyinstaller\Sextant" "/DOUTFILE=$out" `
     "/DICON=$root\sextant\data\sextant.ico" "/DLICENSE=$root\LICENSE" packaging\sextant.nsi
 if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
 "built $out"

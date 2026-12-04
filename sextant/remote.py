@@ -688,9 +688,12 @@ def wsl_gdbserver(distribution: str | None = None, install: bool = True) -> str 
     base = ["wsl"] + (["-d", distribution] if distribution else []) + ["-e", "sh", "-c"]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     script = (f'command -v gdbserver || {{ f="{_GDBSERVER_DIR}/usr/bin/gdbserver"; [ -x "$f" ] && echo "$f"; }}')
+    def paths(out: bytes) -> list[str]:
+        # wsl.exe writes its own messages in UTF-16 (no distribution installed...): only absolute paths count
+        text = out.decode("utf-8", "replace").replace(" ", "")
+        return [line.strip() for line in text.splitlines() if line.strip().startswith("/")]
     try:
-        found = subprocess.run(base + [script], capture_output=True, text=True, timeout=60,
-                               creationflags=flags).stdout.strip().splitlines()
+        found = paths(subprocess.run(base + [script], capture_output=True, timeout=60, creationflags=flags).stdout)
     except Exception:
         return None
     if found:
@@ -700,8 +703,7 @@ def wsl_gdbserver(distribution: str | None = None, install: bool = True) -> str 
     script = (f'set -e; d="{_GDBSERVER_DIR}"; mkdir -p "$d"; cd "$d"; apt-get download gdbserver >/dev/null 2>&1; '
               f'dpkg -x gdbserver_*.deb .; rm -f gdbserver_*.deb; echo "$d/usr/bin/gdbserver"')
     try:
-        out = subprocess.run(base + [script], capture_output=True, text=True, timeout=300,
-                             creationflags=flags).stdout.strip().splitlines()
+        out = paths(subprocess.run(base + [script], capture_output=True, timeout=300, creationflags=flags).stdout)
     except Exception:
         return None
     return out[-1] if out else None

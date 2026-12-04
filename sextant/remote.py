@@ -690,7 +690,7 @@ def wsl_gdbserver(distribution: str | None = None, install: bool = True) -> str 
     script = (f'command -v gdbserver || {{ f="{_GDBSERVER_DIR}/usr/bin/gdbserver"; [ -x "$f" ] && echo "$f"; }}')
     def paths(out: bytes) -> list[str]:
         # wsl.exe writes its own messages in UTF-16 (no distribution installed...): only absolute paths count
-        text = out.decode("utf-8", "replace").replace(" ", "")
+        text = out.decode("utf-8", "replace").replace("\0", "")
         return [line.strip() for line in text.splitlines() if line.strip().startswith("/")]
     try:
         found = paths(subprocess.run(base + [script], capture_output=True, timeout=60, creationflags=flags).stdout)

@@ -293,7 +293,9 @@ class Listing:
             target = p.name_of(v) or f"{v:X}"
             imp = next((i for i in p.binary.imports if i.slot == a), None)
             if imp:
-                target = f"{imp.name}" + (f"    ; {imp.library}" if imp.library else "")
+                proto = p.system_prototype(imp.name)
+                notes = [x for x in (imp.library, proto.c(imp.name) if proto else "") if x]
+                target = f"{imp.name}" + (f"    ; {' ; '.join(notes)}" if notes else "")
             return f"{prefix}  {kw} offset {target}" + (f" ; {comment}" if comment else "")
         if k == "bytes":
             data = row.value

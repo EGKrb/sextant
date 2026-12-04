@@ -75,7 +75,8 @@ def main(argv=None):
             help="the project's C types (struct, union, enum, typedef)")
     command("settype", (["where"], {}), (["type"], {}), help="the type of the data at an address (\"\" removes it)")
     command("prototype", (["where"], {}), (["decl"], {}), help="a function's C prototype (\"\" removes it)")
-    command("sigapply", (["sigs"], {"nargs": "+", "metavar": "SIGFILE"}),
+    command("sigapply", (["sigs"], {"nargs": "*", "metavar": "SIGFILE"}),
+            (["--bundled"], {"action": "store_true", "help": "the signatures shipped with Sextant for this binary"}),
             (["--dry-run"], {"action": "store_true", "help": "show the matches without renaming"}),
             help="name the functions that signature files (.sxsig) recognize")
     mk = sub.add_parser("sigmake", help="make a signature file from binaries that have names")
@@ -90,8 +91,12 @@ def main(argv=None):
                         "help": "a hardware breakpoint: x, w or rw (x:main, w:counter:4)"}),
             (["--regs"], {"action": "store_true", "help": "print the registers at each stop"}),
             (["--max"], {"type": int, "default": 100, "help": "stop after this many breakpoint hits"}),
+            (["--remote"], {"metavar": "HOST:PORT", "help": "debug through a GDB server already listening"}),
+            (["--qemu"], {"metavar": "PATH", "help": "run the program under this QEMU user-mode emulator"}),
+            (["--wsl"], {"action": "store_true", "help": "run a Linux program under gdbserver in WSL"}),
             (["--args"], {"nargs": argparse.REMAINDER, "default": [], "help": "the program's arguments"}),
-            help="run a Windows program under the debugger, printing each stop")
+            help="run a program under the debugger (Windows; Linux through WSL, QEMU or a GDB server), "
+                 "printing each stop")
     command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
             help="run a Python script with `program` (the opened binary)")
     command("gui", help="open the window")
@@ -191,15 +196,38 @@ def main(argv=None):
                 raise SystemExit(f"{args.where}: not in a function")
             p.set_prototype(f.start, args.decl or None)
         elif c == "sigapply":
+            if args.bundled:
+                from . import signatures
+                found = p.apply_bundled_signatures(rename=not args.dry_run)
+                for a, name in sorted(found.items()):
+                    print(f"{a:#x}  {name}")
+                names = ", ".join(f["name"] for f in signatures.bundled(b)) or "none for this binary"
+                print(f"Sextant's signatures ({names}): {len(found)} function(s) recognized")
             for path in args.sigs:
                 found = p.apply_signatures(path, rename=not args.dry_run)
                 for a, name in sorted(found.items()):
                     print(f"{a:#x}  {name}")
                 print(f"{path}: {len(found)} function(s) recognized")
         elif c == "debug":
-            from .debugger import Debugger
-            d = Debugger.launch(b.path, args.args, new_console=False)
-            delta = d.base - b.base
+            entry = b.entries[0][0] if b.entries else None
+            if args.remote or args.qemu or args.wsl or b.format != "PE":
+                from . import remote
+                if args.remote:
+                    host, port = args.remote.rsplit(":", 1)
+                    d = remote.RemoteDebugger.connect(host or "localhost", int(port), b.language, path=b.path,
+                                                      entry=entry)
+                elif args.qemu or (not args.wsl and not b.language.startswith("x86")):
+                    qemu = args.qemu or remote.find_qemu(b.language)
+                    if not qemu:
+                        raise SystemExit(f"no QEMU emulator for {b.language} (--qemu, or SEXTANT_QEMU)")
+                    d = remote.RemoteDebugger.launch_qemu(qemu, b.path, args.args, language=b.language, entry=entry)
+                else:
+                    d = remote.RemoteDebugger.launch_wsl(b.path, args.args, language=b.language, entry=entry)
+                delta = d.base
+            else:
+                from .debugger import Debugger
+                d = Debugger.launch(b.path, args.args, new_console=False)
+                delta = d.base - b.base
             for w in args.__dict__["break"] + [x for x, _ in p.breakpoints().items()]:
                 a = parse_where(p, w) if isinstance(w, str) else w
                 d.add_breakpoint(a + delta)

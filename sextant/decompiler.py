@@ -109,13 +109,21 @@ class Decompiler:
         # writable ranges that do not change once the binary is loaded
         for start, size in b.constant:
             self._command(f"constant {start:x} {size:x}")
-        # the types, the prototypes, the types of globals
-        for line in typesys.definitions(p.types):
-            self._command(line)
-        for a in p.prototypes():
+        # the prototypes (the user's, then the system's for imports and known functions), then the types they use
+        protos = {}
+        for slot, f in p.import_prototypes().items():
+            stand_in = next((a for a, n in self.extern.items() if n == next(i.name for i in b.imports
+                                                                          if i.slot == slot)), None)
+            if stand_in is not None:
+                protos[stand_in] = f
+        for a in list(p.analysis.functions) + list(p.prototypes()):
             f = p.prototype(a)
             if f is not None:
-                self._command(f"proto {a:x} {typesys.encode_func(f)}")
+                protos[a] = f
+        for line in typesys.definitions(p.types):
+            self._command(line)
+        for a, f in protos.items():
+            self._command(f"proto {a:x} {typesys.encode_func(f)}")
         globals_ = self._globals()
         for a in p.data_types():
             t = p.data_type(a)

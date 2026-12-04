@@ -42,7 +42,7 @@ def main():
         for folder, dirs, files in os.walk(os.path.join(ROOT, "sextant")):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
             for f in files:
-                if f.endswith(".py"):
+                if f.endswith((".py", ".sxtl", ".sxsig", ".ico", ".png")) or f == "index.json":
                     src = os.path.join(folder, f)
                     add(src, os.path.relpath(src, ROOT).replace(os.sep, "/"))
         add(exe, "bin/sextant-decomp.exe")

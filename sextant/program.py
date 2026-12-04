@@ -167,13 +167,45 @@ class Program:
         self._changed()
 
     def prototype(self, address: int) -> typesys.Func | None:
+        """the user's prototype of the function at address, or the system's when its name is a known function
+        (an import, or a library function a signature or a symbol named)"""
         decl = self.prototypes().get(address)
-        if not decl:
+        if decl:
+            try:
+                return self.types.parse_prototype(decl)
+            except typesys.CParseError:
+                return None
+        name = self.name_of(address)
+        return self.system_prototype(name) if name else None
+
+    def system_prototype(self, name: str) -> typesys.Func | None:
+        """the prototype the platform's headers give a function (CreateFileW, printf...)"""
+        sysl = self.system_types
+        if sysl is None or not name:
             return None
-        try:
-            return self.types.parse_prototype(decl)
-        except typesys.CParseError:
-            return None
+        for n in (name, name.split("@")[0], name.removeprefix("__imp_"), name.lstrip("_")):
+            if n in sysl:
+                cache = self._cache.setdefault("system_protos", {})
+                key = (id(self.types), n)
+                if key not in cache:
+                    cache[key] = sysl.prototype(n, self.types)
+                return cache[key]
+        return None
+
+    @property
+    def system_types(self):
+        if not hasattr(self, "_system_types"):
+            self._system_types = typesys.system_types(self.binary)
+        return self._system_types
+
+    def import_prototypes(self) -> dict[int, typesys.Func]:
+        """slot -> prototype of the imports the platform's headers know"""
+        out = {}
+        for imp in self.binary.imports:
+            f = self.system_prototype(imp.name)
+            if f is not None:
+                out[imp.slot] = f
+        return out
 
     # ---------------------------------------------------------------------------------- breakpoints ---
     def breakpoints(self) -> dict[int, tuple[str, int]]:
@@ -201,6 +233,8 @@ class Program:
             out[a] = name
             if not rename:
                 continue
+            if a not in self.analysis.functions:          # found in code no function covered
+                self.add_function(a)
             self.db.set_name(a, name)
             if m.signature.library:
                 self.db.set_comment(a, f"library: {m.signature.library}", "func")
@@ -213,6 +247,14 @@ class Program:
         if rename and out:
             self._changed()
         return out
+
+    def apply_bundled_signatures(self, rename: bool = True) -> dict[int, str]:
+        """the signatures shipped with Sextant for this binary's processor and platform, all at once"""
+        from . import signatures
+        files = signatures.bundled(self.binary)
+        if not files:
+            return {}
+        return self.apply_signatures(signatures.load_all([f["path"] for f in files]), rename)
 
     # ---------------------------------------------------------------------------------------- types ---
     def _type_library(self, source: str) -> typesys.TypeLibrary:

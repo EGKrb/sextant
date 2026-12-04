@@ -24,5 +24,8 @@ version = { attr = "sextant.__version__" }
 [tool.setuptools.packages.find]
 include = ["sextant*"]
 
+[tool.setuptools.package-data]
+sextant = ["data/typelibs/*.sxtl", "data/sigs/*.sxsig", "data/sigs/index.json", "data/sextant.ico", "data/sextant.png"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

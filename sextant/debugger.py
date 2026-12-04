@@ -43,12 +43,6 @@ EXCEPTION_BREAKPOINT = 0x80000003
 EXCEPTION_SINGLE_STEP = 0x80000004
 STATUS_WX86_BREAKPOINT = 0x4000001F
 STATUS_WX86_SINGLE_STEP = 0x4000001E
-EXCEPTION_NAMES = {
-    0xC0000005: "access violation", 0xC000001D: "illegal instruction", 0xC0000094: "integer division by zero",
-    0xC0000095: "integer overflow", 0xC00000FD: "stack overflow", 0xC0000096: "privileged instruction",
-    0x80000002: "datatype misalignment", 0xC0000409: "stack buffer overrun", 0xE06D7363: "C++ exception",
-    0xC0000374: "heap corruption", 0x40010006: "debug print", 0x406D1388: "thread name",
-}
 
 CONTEXT_AMD64 = 0x00100000
 CONTEXT_I386 = 0x00010000
@@ -194,8 +188,7 @@ VirtualQueryEx = _fn("VirtualQueryEx", ctypes.c_size_t, W.HANDLE, ctypes.c_void_
 GetFinalPathNameByHandleW = _fn("GetFinalPathNameByHandleW", W.DWORD, W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD)
 
 
-class DebuggerError(OSError):
-    pass
+from .dbgtypes import EXCEPTION_NAMES, Breakpoint, DebuggerError, Event, Module  # noqa: E402,F401
 
 
 def _check(ok, what):
@@ -205,47 +198,6 @@ def _check(ok, what):
 
 
 # --------------------------------------------------------------------------------------------------- model ---
-@dataclass
-class Module:
-    base: int
-    path: str
-    size: int = 0
-
-    @property
-    def name(self):
-        return os.path.basename(self.path) if self.path else f"module_{self.base:x}"
-
-
-@dataclass
-class Event:
-    """why the process stopped"""
-    kind: str                 # entry, breakpoint, step, exception, pause, system, exited, ...
-    address: int = 0
-    thread: int = 0
-    code: int = 0             # exception code / exit code
-    first_chance: bool = True
-    text: str = ""
-
-    def __str__(self):
-        if self.kind == "exited":
-            return f"the process exited with code {self.code:#x}"
-        if self.kind == "exception":
-            name = EXCEPTION_NAMES.get(self.code, f"exception {self.code:#010x}")
-            return f"{name} at {self.address:#x} ({'first' if self.first_chance else 'second'} chance){self.text}"
-        return f"{self.kind} at {self.address:#x} (thread {self.thread})"
-
-
-@dataclass
-class Breakpoint:
-    address: int
-    original: bytes = b""
-    enabled: bool = True
-    temporary: bool = False
-    hardware: str | None = None     # None (int3), "x" (execute), "w" (write), "rw" (read/write)
-    size: int = 1
-    hits: int = 0
-
-
 REGS64 = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
           "r15", "rip", "eflags"]
 REGS32 = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip", "eflags"]
@@ -711,6 +663,10 @@ class Debugger:
         ctx, _ = self._context(tid)
         setattr(ctx, "EFlags" if name == "eflags" else name.capitalize(), value)
         self._set_context(tid, ctx)
+
+    @property
+    def pointer_size(self) -> int:
+        return 4 if self.wow64 else 8
 
     def ip(self, thread: int | None = None) -> int:
         ctx, _ = self._context(thread or self.current_thread())

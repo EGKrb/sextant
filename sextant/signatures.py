@@ -132,6 +132,51 @@ class SignatureSet:
         return self._index[0].get(data[:KEY], []) + self._index[1]
 
 
+def bundled_dir() -> str:
+    import os
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "sigs")
+
+
+def bundled(binary=None) -> list[dict]:
+    """the signature files shipped with Sextant ({"name", "path", "description", ...}); with a binary, those of
+    its processor and platform"""
+    import os
+    folder = bundled_dir()
+    try:
+        with open(os.path.join(folder, "index.json"), encoding="utf-8") as f:
+            index = json.load(f)
+    except OSError:
+        return []
+    out = []
+    for name, info in sorted(index.items()):
+        path = os.path.join(folder, name + ".sxsig")
+        if not os.path.exists(path):
+            continue
+        if binary is not None:
+            if info.get("processor") != processor_key(binary):
+                continue
+            platform = "windows" if binary.format == "PE" else "linux" if binary.format == "ELF" else None
+            if info.get("platform") and platform and info["platform"] != platform:
+                continue
+        out.append(dict(info, name=name, path=path))
+    return out
+
+
+def load_all(paths, name: str = "") -> SignatureSet:
+    """several signature files as one set (so that their ambiguities are seen); each signature keeps its
+    library's name"""
+    sigs = None
+    for path in paths:
+        s = SignatureSet.load(path)
+        for x in s.signatures:
+            x.library = x.library or s.name
+        if sigs is None:
+            sigs = SignatureSet(s.processor, name, list(s.signatures))
+        elif s.processor == sigs.processor:
+            sigs.signatures += s.signatures
+    return sigs or SignatureSet("", name)
+
+
 def processor_key(binary) -> str:
     """what signatures must share with a binary: processor, endianness and size"""
     return ":".join(binary.language.split(":")[:3])
@@ -258,6 +303,82 @@ def make(programs, name: str = "", include=None) -> SignatureSet:
     return sigs or SignatureSet("", name)
 
 
+def _trim_padding(language: str, data: bytes, mask: bytearray) -> int:
+    """the length of a function without the alignment padding after its last instruction"""
+    if not language.startswith("x86"):
+        n = len(data)
+        while n >= 4 and data[n - 4:n] in (b"\0\0\0\0", b"\x1f\x20\x03\xd5", b"\xd5\x03\x20\x1f"):
+            n -= 4
+        return n
+    import pypcode
+    ctx = _contexts.get(language)
+    if ctx is None:
+        ctx = _contexts[language] = pypcode.Context(language)
+    end = 0
+    try:
+        dx = ctx.disassemble(data, 0, 0, 0)
+    except Exception:
+        return len(data)
+    pos = 0
+    for ins in dx.instructions:
+        pos = ins.addr.offset + ins.length
+        m = ins.mnem.upper()
+        if m.startswith("NOP") or m == "INT3" or data[ins.addr.offset:pos].strip(b"\0") == b"":
+            continue
+        end = pos
+    if pos < len(data):                  # undecodable bytes (data): kept
+        tail = data[pos:].rstrip(b"\xcc\x90\0")
+        if tail:
+            return len(data)
+    return end or len(data)
+
+
+_contexts: dict = {}
+
+
+def make_from_objects(paths, name: str = "", include=None) -> SignatureSet:
+    """the signatures of the functions of object files and static libraries (.o, .obj, .a, .lib): their
+    relocations say which bytes the link changes"""
+    from . import objfile
+    sigs = None
+    for path in paths:
+        for f in objfile.functions(path):
+            key = ":".join(f.language.split(":")[:3])
+            if sigs is None:
+                sigs = SignatureSet(key, name)
+            elif key != sigs.processor:
+                continue                      # another processor in the same archive: left out
+            if include and not include(f.name):
+                continue
+            if ".cold" in f.name:             # a fragment GCC moved away from its function
+                continue
+            n = min(_trim_padding(f.language, f.data, f.mask), MAX_SIZE)
+            if n < MIN_SIZE:
+                continue
+            mask = bytes(f.mask[:n])
+            if sum(mask) < MIN_FIXED:
+                continue
+            pattern = bytes(x if k else 0 for x, k in zip(f.data[:n], mask))
+            sigs.signatures.append(Signature(f.name, pattern, mask, [c for c in f.calls if c[0] < n], None, name))
+    if sigs is None:
+        return SignatureSet("", name)
+    # the same function under several names (aliases) stays once per name; exact duplicates go
+    seen = set()
+    unique = []
+    for s in sigs.signatures:
+        k = (s.name, s.pattern, s.mask)
+        if k not in seen:
+            seen.add(k)
+            unique.append(s)
+    sigs.signatures = unique
+    return sigs
+
+
+def _preferred(names) -> str:
+    """among aliases of one function, the name a reader expects (no leading underscores, then the shortest)"""
+    return min(names, key=lambda n: (len(n) - len(n.lstrip("_")), len(n), n))
+
+
 # ----------------------------------------------------------------------------------------------- applying ---
 
 @dataclass
@@ -285,7 +406,7 @@ def find(program, sigs: SignatureSet, passes: int = 4) -> dict[int, Match]:
             best: list[Match] = []
             for s in sigs.candidates(data):
                 # a signature longer than the function can still match (the analysis may stop early)
-                if s.size > len(data) or s.size < size // 2 or not s.matches(data):
+                if s.size > len(data) or (s.size < size // 2 and s.size < MAX_SIZE) or not s.matches(data):
                     continue
                 ok, confirmed = _check_calls(program, f.start, s, names)
                 if not ok:
@@ -297,20 +418,120 @@ def find(program, sigs: SignatureSet, passes: int = 4) -> dict[int, Match]:
                     best.append(m)
             if not best:
                 continue
-            if len({m.signature.name for m in best}) == 1:
-                found[f.start] = best[0]
-                names[f.start] = best[0].signature.name
+            names_ = {m.signature.name for m in best}
+            same_code = len({(m.signature.pattern, m.signature.mask) for m in best}) == 1 and                 len({m.signature.library for m in best}) == 1
+            if len(names_) == 1 or same_code:
+                # one function, or one function under several names (aliases)
+                chosen = _preferred(names_)
+                found[f.start] = next(m for m in best if m.signature.name == chosen)
+                names[f.start] = chosen
                 new = True
         if not new:
             break
+    # code no function covers (functions nothing calls, outside the exception tables): the signatures find
+    # their starts too
+    for a, m in _scan_gaps(program, sigs, names):
+        found[a] = m
+        names[a] = m.signature.name
+    # functions the analysis took for the tail of another one (reached by a jump): a jump target where a
+    # signature matches starts a function
+    starts = set(program.analysis.functions)
+    for target in sorted(program.analysis.xrefs_to):
+        if target in starts or target in found or target not in program.analysis.insns:
+            continue
+        if not any(k == "jump" for _, k in program.analysis.xrefs_to[target]):
+            continue
+        data = program.binary.read(target, MAX_SIZE)
+        m = _match_at(program, sigs, target, target + MAX_SIZE, data, names)
+        if m is not None and m.signature.size >= 32:
+            found[target] = m
+            names[target] = m.signature.name
     return found
+
+
+PADDING = (0xCC, 0x90, 0x00)
+
+
+def _scan_gaps(program, sigs: SignatureSet, names: dict):
+    b = program.binary
+    covered = sorted(program.analysis.insns)
+    import bisect
+    for seg in b.segments:
+        if not seg.execute or not seg.filesize:
+            continue
+        end = seg.start + min(seg.size, seg.filesize)
+        data = b.read(seg.start, end - seg.start)
+        pos = seg.start
+        while pos < end:
+            i = bisect.bisect_left(covered, pos)
+            if i < len(covered) and covered[i] == pos:
+                insn = program.analysis.insns[pos]
+                pos += max(insn.size, 1)
+                continue
+            gap_end = covered[i] if i < len(covered) else end
+            gap_end = min(gap_end, end)
+            while pos < gap_end and data[pos - seg.start] in PADDING:
+                pos += 1
+            if pos >= gap_end:
+                continue
+            m = _match_at(program, sigs, pos, gap_end, data[pos - seg.start:pos - seg.start + MAX_SIZE], names)
+            if m is not None:
+                yield pos, m
+                pos += m.signature.size
+            else:
+                pos = (pos | 0xF) + 1           # the next 16-byte boundary
+            # the rest of the gap continues the loop
+
+
+def _match_at(program, sigs, address, limit, data, names) -> Match | None:
+    best = []
+    for s in sigs.candidates(data):
+        if s.size > len(data) or address + s.size > limit + 16 or not s.matches(data):
+            continue
+        ok, confirmed = _check_calls_raw(program, address, s, names)
+        if not ok:
+            continue
+        m = Match(address, s, confirmed)
+        if not best or (confirmed, s.size) > (best[0].confirmed, best[0].signature.size):
+            best = [m]
+        elif (confirmed, s.size) == (best[0].confirmed, best[0].signature.size):
+            best.append(m)
+    if not best:
+        return None
+    if len({m.signature.name for m in best}) == 1 or             (len({(m.signature.pattern, m.signature.mask) for m in best}) == 1 and
+             len({m.signature.library for m in best}) == 1):
+        chosen = _preferred({m.signature.name for m in best})
+        return next(m for m in best if m.signature.name == chosen)
+    return None
+
+
+def _check_calls_raw(program, start: int, s: Signature, found: dict[int, str]) -> tuple[bool, int]:
+    """_check_calls for code not yet analyzed: the instructions are decoded where the signature says"""
+    confirmed = 0
+    for off, callee in s.calls:
+        insn = program.proc.decode(start + off)
+        if insn is None:
+            return False, 0
+        known = None
+        for t in list(insn.targets) + list(insn.refs):
+            imp = next((i.name for i in program.binary.imports if i.slot == t), None)
+            n = imp or found.get(t) or program.name_of(t)
+            if n and not is_auto_name(n):
+                known = n.removeprefix("__imp_")
+                break
+        if known is None:
+            continue
+        if known != callee and known.split("@")[0] != callee.split("@")[0]:
+            return False, 0
+        confirmed += 1
+    return True, confirmed
 
 
 def _check_calls(program, start: int, s: Signature, found: dict[int, str]) -> tuple[bool, int]:
     """whether the calls of the function agree with the signature's: (no contradiction, calls confirmed)"""
     confirmed = 0
     for off, callee in s.calls:
-        insn = program.analysis.insns.get(start + off)
+        insn = program.analysis.insns.get(start + off) or program.proc.decode(start + off)
         if insn is None:
             return False, 0
         targets = list(insn.targets) + list(insn.refs)

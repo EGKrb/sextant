@@ -1018,3 +1018,108 @@ def _typedef_deps(t: CType):
         yield from _typedef_deps(t.ret)
         for _, p in t.params:
             yield from _typedef_deps(p)
+
+
+# ---------------------------------------------------------------------------------- system type libraries ---
+
+class SystemTypes:
+    """A platform's function prototypes and their types (.sxtl, made by tools/make_typelib.py from C headers).
+    Only what a program needs is parsed, into its TypeLibrary."""
+
+    def __init__(self, path: str):
+        import gzip
+        import json
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("format") != "sextant-typelib":
+            raise ValueError(f"{path}: not a Sextant type library")
+        self.name = data["name"]
+        self.types: dict[str, dict] = data["types"]
+        self.functions: dict[str, dict] = data["functions"]
+        self._loaded: dict[int, set] = {}          # id(TypeLibrary) -> names parsed into it
+
+    def __contains__(self, name):
+        return name in self.functions
+
+    def _load(self, lib: TypeLibrary, names) -> None:
+        done = self._loaded.setdefault(id(lib), set())
+        state: dict[str, int] = {}
+        order: list[str] = []
+        types = self.types
+
+        def direct(name, seen):
+            for x in types.get(name, {}).get("direct", []):
+                if x not in seen:
+                    seen.add(x)
+                    yield x
+                    yield from direct(x, seen)
+
+        def visit(n):
+            if n in done or state.get(n) or n not in types:
+                return
+            state[n] = 1
+            for d, level in types[n].get("deps", {}).items():
+                if level >= 1:
+                    visit(d)
+                    if level == 2:
+                        for x in direct(d, set()):
+                            visit(x)
+            state[n] = 2
+            order.append(n)
+        # what parsing needs, and the structures behind pointers up to two levels away
+        reach: set = set()
+        stack = [(n, 0) for n in names]
+        while stack:
+            n, depth = stack.pop()
+            if n in reach or n in done or n not in types:
+                continue
+            reach.add(n)
+            for d, level in types[n].get("deps", {}).items():
+                if level >= 1:
+                    stack.append((d, depth))
+                elif depth < 2:
+                    stack.append((d, depth + 1))
+        for n in sorted(reach):
+            visit(n)
+        for n in order:
+            done.add(n)
+            if n in lib.builtin and lib.get(n) is not None and n not in ("GUID",):
+                continue
+            try:
+                lib.parse(types[n]["decl"])
+            except CParseError:
+                pass
+        lib.order = [t for t in lib.order if not getattr(t, "_system", False)]
+
+    def prototype(self, name: str, lib: TypeLibrary) -> Func | None:
+        """the prototype of function name, its types parsed into lib"""
+        entry = self.functions.get(name)
+        if entry is None:
+            return None
+        before = list(lib.order)
+        self._load(lib, list(entry.get("deps", {})))
+        lib.order = before          # the system's types are not the user's
+        try:
+            return lib.parse_prototype(entry["decl"])
+        except CParseError:
+            return None
+
+
+_SYSTEM: dict[str, SystemTypes] = {}
+
+
+def system_types(binary) -> SystemTypes | None:
+    """the type library for a binary's platform: Windows x64 / x86 for PE files, the C library otherwise"""
+    import os
+    if binary.format == "PE":
+        name = "windows-x64" if binary.bits == 64 else "windows-x86"
+    elif binary.format in ("ELF", "MACHO"):
+        name = "libc-x86_64"
+    else:
+        return None
+    if name not in _SYSTEM:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "typelibs", name + ".sxtl")
+        if not os.path.exists(path):
+            return None
+        _SYSTEM[name] = SystemTypes(path)
+    return _SYSTEM[name]

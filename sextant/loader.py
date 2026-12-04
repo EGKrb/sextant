@@ -180,6 +180,25 @@ def _load_pe(path: str, b: lief.PE.Binary, data: bytes) -> Binary:
     for tls in ([b.tls] if b.has_tls else []):
         for i, cb in enumerate(tls.callbacks):
             out.entries.append((cb, f"TlsCallback_{i}"))
+    # the COFF symbol table (kept by MinGW and clang unless stripped)
+    try:
+        sections = list(b.sections)
+        for sym in b.symbols:
+            idx = sym.section_idx
+            if idx <= 0 or idx > len(sections) or not sym.name or sym.name.startswith("."):
+                continue
+            sec = sections[idx - 1]
+            a = base + sec.virtual_address + sym.value
+            name = sym.name
+            if machine == M.I386 and name.startswith("_") and not name.startswith("__"):
+                name = name[1:].split("@")[0]
+            if sym.is_function or (sec.has_characteristic(C.CNT_CODE) and sym.is_external):
+                out.functions.add(a)
+                out.symbols.setdefault(a, name)
+            elif sym.is_external:
+                out.symbols.setdefault(a, name)
+    except Exception:
+        pass
     return out
 
 

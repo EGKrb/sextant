@@ -28,14 +28,30 @@ class _Worker(QObject):
     def __init__(self):
         super().__init__()
         self.dbg = None
+        self.delta = 0           # process address - file address
 
     @Slot(str, list, list, object)
-    def start(self, path, args, breakpoints, file_base):
-        from ..debugger import Debugger
+    def start(self, path, args, breakpoints, how):
+        """how: {"mode": "windows" | "wsl" | "qemu" | "remote", "file_base", "language", "entry", ...}"""
         try:
-            self.dbg = Debugger.launch(path, args)
+            mode = how["mode"]
+            if mode == "windows":
+                from ..debugger import Debugger
+                self.dbg = Debugger.launch(path, args)
+                self.delta = self.dbg.base - how["file_base"]          # where the system loaded it (ASLR)
+            else:
+                from ..remote import RemoteDebugger
+                if mode == "wsl":
+                    self.dbg = RemoteDebugger.launch_wsl(path, args, language=how["language"], entry=how["entry"])
+                elif mode == "qemu":
+                    self.dbg = RemoteDebugger.launch_qemu(how["qemu"], path, args, language=how["language"],
+                                                          entry=how["entry"])
+                else:
+                    self.dbg = RemoteDebugger.connect(how["host"], how["port"], how["language"], path=path,
+                                                      entry=how["entry"])
+                self.delta = self.dbg.base
             self.dbg.on_event = self.log.emit
-            delta = self.dbg.base - file_base         # where the system loaded it (ASLR)
+            delta = self.delta
             for address, kind, size in breakpoints:
                 self.dbg.add_breakpoint(address + delta, hardware=None if kind == "sw" else kind, size=size)
             self.stopped.emit(self.dbg.last)
@@ -47,6 +63,7 @@ class _Worker(QObject):
         from ..debugger import Debugger
         try:
             self.dbg = Debugger.attach(pid)
+            self.delta = 0
             self.dbg.on_event = self.log.emit
             for address, kind, size in breakpoints:
                 self.dbg.add_breakpoint(address, hardware=None if kind == "sw" else kind, size=size)
@@ -127,8 +144,7 @@ class DebugController(QObject):
 
     def delta(self) -> int:
         """process address - file address of the main module"""
-        p = self.w.program
-        return (self.dbg.base - p.binary.base) if self.dbg and p else 0
+        return self.worker.delta if self.dbg else 0
 
     def to_file(self, address: int) -> int | None:
         p = self.w.program
@@ -151,16 +167,51 @@ class DebugController(QObject):
             return
         if self.active:
             return self.command("cont")
-        if p.binary.format != "PE":
-            QMessageBox.information(w, "Debugger", "The debugger runs Windows programs (PE).")
-            return
-        if p.binary.path.lower().endswith(".dll"):
-            QMessageBox.information(w, "Debugger", "Start the program that loads this DLL, then attach to it.")
-            return
+        b = p.binary
+        how = {"file_base": b.base, "language": b.language,
+               "entry": b.entries[0][0] if b.entries else None}
+        if b.format == "PE":
+            if b.path.lower().endswith(".dll"):
+                QMessageBox.information(w, "Debugger", "Start the program that loads this DLL, then attach to it.")
+                return
+            how["mode"] = "windows"
+        elif b.format == "ELF":
+            from ..remote import find_qemu, wsl_available
+            qemu = find_qemu(b.language)
+            native = b.language.startswith("x86:LE:64") or b.language.startswith("x86:LE:32")
+            if native and wsl_available():
+                how["mode"] = "wsl"
+            elif qemu:
+                how.update(mode="qemu", qemu=qemu)
+            else:
+                return self.remote()
+        else:
+            return self.remote()
         self.running = True
         self._update_actions()
-        w.console.log(f"starting {p.binary.path} {subprocess.list2cmdline(self.args)}")
-        self._start.emit(p.binary.path, self.args, self._project_breakpoints(0), p.binary.base)
+        w.console.log(f"starting {b.path} {subprocess.list2cmdline(self.args)} ({how['mode']})")
+        self._start.emit(b.path, self.args, self._project_breakpoints(0), how)
+
+    def remote(self):
+        """debug through a GDB server already listening (gdbserver, QEMU -g, a board's stub)"""
+        w = self.w
+        p = w.program
+        if not p or self.active:
+            return
+        text, ok = QInputDialog.getText(w, "Remote debugging", "GDB server (host:port):", text=self._last_remote)
+        if not ok or ":" not in text:
+            return
+        self._last_remote = text
+        host, port = text.rsplit(":", 1)
+        b = p.binary
+        how = {"mode": "remote", "host": host or "localhost", "port": int(port), "file_base": b.base,
+               "language": b.language, "entry": b.entries[0][0] if b.entries else None}
+        self.running = True
+        self._update_actions()
+        w.console.log(f"connecting to {text}")
+        self._start.emit(b.path, self.args, self._project_breakpoints(0), how)
+
+    _last_remote = "localhost:1234"
 
     def attach(self):
         w = self.w
@@ -288,7 +339,7 @@ class DebugController(QObject):
     def _fill(self, ip):
         d = self.dbg
         regs = d.registers()
-        width = 8 if d.wow64 else 16
+        width = 2 * d.pointer_size
         rows = []
         for name, v in regs.items():
             what = self.describe(v) if name != "eflags" else _flags(v)

@@ -13,7 +13,7 @@ import sys
 import traceback
 
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog, QStackedWidget, QTabWidget,
                                QVBoxLayout, QWidget)
@@ -98,6 +98,9 @@ class MainWindow(QMainWindow):
         self.future: list[int] = []
         self.current: int | None = None
         self.setWindowTitle(f"Sextant {__version__}")
+        icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "sextant.ico")
+        if os.path.exists(icon):
+            self.setWindowIcon(QIcon(icon))
         self.resize(1500, 920)
         self.console = Console(self)
         self._docks()
@@ -166,6 +169,7 @@ class MainWindow(QMainWindow):
         self._act(f, "Open &raw binary...", self.open_raw_dialog)
         self._act(f, "&Run script...", self.run_script, "Alt+F7")
         self._act(f, "&Export listing...", self.export_listing)
+        self._act(f, "Apply Sextant's si&gnatures", self.apply_bundled_signatures)
         self._act(f, "Apply &signatures...", self.apply_signatures)
         self._act(f, "&Make signatures...", self.make_signatures)
         f.addSeparator()
@@ -211,6 +215,7 @@ class MainWindow(QMainWindow):
         d.addSeparator()
         self._act(d, "&Arguments...", lambda: self.debug.set_arguments())
         self.a_attach = self._act(d, "Attac&h to process...", self._debug_attach)
+        self._act(d, "Re&mote debugging (GDB server)...", self._debug_remote)
         self.a_detach = self._act(d, "&Detach", lambda: self.debug.detach())
         h = m.addMenu("&Help")
         self._act(h, "&About", lambda: QMessageBox.about(self, "Sextant", f"Sextant {__version__}\nDisassembler and "
@@ -604,6 +609,30 @@ class MainWindow(QMainWindow):
         if paths:
             self.refresh()
 
+    def apply_bundled_signatures(self):
+        """the signatures shipped with Sextant for this binary's processor and platform"""
+        p = self.program
+        if not p:
+            return
+        from .. import signatures
+        files = signatures.bundled(p.binary)
+        if not files:
+            self.console.log("no signatures shipped for this processor and platform")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            found = p.apply_bundled_signatures()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.console.log(f"{len(found)} function(s) recognized ({', '.join(f['name'] for f in files)})")
+        by_lib = {}
+        for a, name in found.items():
+            lib = (p.comment(a, "func") or "").removeprefix("library: ")
+            by_lib[lib] = by_lib.get(lib, 0) + 1
+        for lib, n in sorted(by_lib.items()):
+            self.console.log(f"  {lib}: {n}")
+        self.refresh()
+
     def make_signatures(self):
         """signatures of this binary's named functions (to recognize them elsewhere)"""
         p = self.program
@@ -628,6 +657,10 @@ class MainWindow(QMainWindow):
     def _debug_start(self):
         self._show_debug_docks()
         self.debug.start()
+
+    def _debug_remote(self):
+        self._show_debug_docks()
+        self.debug.remote()
 
     def _debug_attach(self):
         self._show_debug_docks()

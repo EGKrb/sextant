@@ -26,3 +26,11 @@ for t in x86_64 i686; do
         -Wl,/entry:start -Wl,/subsystem:console -o dbgtest-$t.exe src/dbgtest.c
     rm -f dbgtest-$t.lib
 done
+# the remote debugger's Linux programs (no C library)
+for t in x86_64 aarch64; do
+    "$CLANG" --target=$t-linux-gnu -O1 $FLAGS -static -Wl,-e,_start -o dbgtest-linux-$t.elf src/dbgtest_linux.c
+done
+# the bundled signatures' test: a Windows program linking zlib statically (MSYS2 CLANG64), with and without
+# its symbols
+"$CLANG" -O2 -static src/zlibtest.c -lz -o zlibtest-x64-symbols.exe
+"$CLANG" -O2 -static -s src/zlibtest.c -lz -o zlibtest-x64.exe

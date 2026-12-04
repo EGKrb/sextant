@@ -153,6 +153,8 @@ class MainWindow(QMainWindow):
         self._act(f, "Open &raw binary...", self.open_raw_dialog)
         self._act(f, "&Run script...", self.run_script, "Alt+F7")
         self._act(f, "&Export listing...", self.export_listing)
+        self._act(f, "Apply &signatures...", self.apply_signatures)
+        self._act(f, "&Make signatures...", self.make_signatures)
         f.addSeparator()
         self._act(f, "E&xit", self.close, "Alt+X")
         e = m.addMenu("&Edit")
@@ -551,6 +553,39 @@ class MainWindow(QMainWindow):
                 for r in L.rows:
                     f.write(L.text(r) + "\n")
             self.console.log(f"listing written to {path}")
+
+    def apply_signatures(self):
+        p = self.program
+        if not p:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "Apply signatures", "", "Sextant signatures (*.sxsig)")
+        total = 0
+        for path in paths:
+            try:
+                found = p.apply_signatures(path)
+            except Exception as e:
+                QMessageBox.warning(self, "Signatures", f"{os.path.basename(path)}: {e}")
+                continue
+            total += len(found)
+            self.console.log(f"{os.path.basename(path)}: {len(found)} function(s) recognized")
+            for a, name in sorted(found.items()):
+                self.console.log(f"  {a:#x}  {name}")
+        if paths:
+            self.refresh()
+
+    def make_signatures(self):
+        """signatures of this binary's named functions (to recognize them elsewhere)"""
+        p = self.program
+        if not p:
+            return
+        from .. import signatures
+        path, _ = QFileDialog.getSaveFileName(self, "Make signatures", os.path.splitext(p.binary.path)[0] + ".sxsig",
+                                              "Sextant signatures (*.sxsig)")
+        if not path:
+            return
+        sigs = signatures.make([p], name=os.path.splitext(os.path.basename(path))[0])
+        sigs.save(path)
+        self.console.log(f"{path}: {len(sigs)} signatures")
 
     def closeEvent(self, e):
         if self.program:

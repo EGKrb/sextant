@@ -66,3 +66,13 @@ def test_cli(sample):
     assert "score" in run_cli("functions", path)
     if has_server():
         assert "score(" in run_cli("decompile", path, "_start")
+
+
+def test_cli_signatures(sample, tmp_path):
+    a = sample("siglib-a-x86_64-linux-gnu.elf")
+    b = sample("siglib-b-x86_64-linux-gnu.elf")
+    sig = str(tmp_path / "libdemo.sxsig")
+    assert "6 signatures" in run_cli("sigmake", sig, a, "--prefix", "lib_")
+    out = run_cli("sigapply", b, sig)
+    assert "6 function(s) recognized" in out
+    assert "lib_lookup" in run_cli("functions", b)

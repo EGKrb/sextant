@@ -19,14 +19,15 @@ and Qt (PySide6) for the window.
 | **Processors** | every SLEIGH language: x86/x64, ARM/Thumb, AArch64, MIPS (32/64, both endiannesses), PowerPC (32/64), RISC-V, SPARC, 68k, AVR, 8051 and more (`sextant --languages`) |
 | **Analysis** | recursive descent from entry points, exports, symbols and exception tables; tail calls; no-return functions; jump tables; import thunks; Thumb functions; delay slots; conditional returns (ARM IT blocks); PowerPC64 local entry points; ASCII and UTF-16 strings; cross-references |
 | **Types** | C declarations (struct, union, enum, typedef, function pointers, bit fields, `#pragma pack`, `__attribute__((packed))`) laid out for the binary's data model; the usual C and Windows typedefs built in; types on data (structures shown field by field in the listing) and function prototypes, both used by the decompiler |
+| **Signatures** | `.sxsig` files made from binaries that have names; they name the same library functions in stripped binaries (bytes that depend on the link masked, callees compared, prototypes carried along) |
 | **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings, your types and prototypes; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, prototypes, bookmarks, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
 | **Scripting** | a Python API (`Program`), a console in the window, `sextant script` from the command line |
 
-Sextant does not include a debugger or library signatures yet, and has no prototypes for system APIs beyond the
-common typedefs.
+Sextant does not include a debugger yet, ships no ready-made signature files (you make them from your own
+binaries) and has no prototypes for system APIs beyond the common typedefs.
 
 ## Installing
 
@@ -92,6 +93,8 @@ python -m sextant decompile program.exe 0x140001000
 python -m sextant xrefs program.exe CreateFileW
 python -m sextant rename program.exe 0x140001000 parse_options
 python -m sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
+python -m sextant sigmake zlib.sxsig zlib-with-symbols.dll --name zlib
+python -m sextant sigapply stripped.exe zlib.sxsig
 python -m sextant types program.exe --add structs.h
 python -m sextant settype program.exe 0x140020000 "struct config"
 python -m sextant prototype program.exe 0x140001000 "int parse_options(int argc, char **argv)"
@@ -124,6 +127,7 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 - `sextant/disasm.py` decodes instructions with SLEIGH and reads their p-code to classify them (jumps, calls,
   returns, conditional forms) and to find the addresses they reference.
 - `sextant/typesys.py` parses C declarations and lays the types out for the binary's data model.
+- `sextant/signatures.py` makes and applies the function signatures.
 - `sextant/analysis.py` finds the functions, their basic blocks, the cross-references and the strings.
 - `sextant/decompiler.py` drives `sextant-decomp` (`native/decomp_server.cpp`): the image, the import stand-ins, the
   names, the read-only ranges and the processor context are sent over a pipe and the decompiler answers with C.
@@ -142,7 +146,9 @@ for frm, kind in p.xrefs_to(p.address_of("CreateFileW")):
 big and little endian, PowerPC, PowerPC64, RISC-V 32/64, Mach-O x86-64 and ARM64) by `tests/samples/build.sh`. The
 tests check the functions found, the strings, the listing and the decompiled C on each of them, the project file,
 raw images, the command line and the graph layout. A second program with a linked list (x86-64 and ARM) checks
-the types: layouts for each data model, the listing of typed data and the decompiled C with structure fields.
+the types: layouts for each data model, the listing of typed data and the decompiled C with structure fields. A
+small library linked into two programs (one with symbols, one stripped; x86-64, i386, AArch64) checks the
+signatures.
 
 ## Licences
 

@@ -15,3 +15,8 @@ done
 for t in x86_64-linux-gnu armv7a-linux-gnueabi; do
     "$CLANG" --target=$t $FLAGS -static -Wl,-e,_start -o structs-$t.elf src/structs.c
 done
+# signatures: the same library in a program with symbols (a) and in another, stripped (b)
+for t in x86_64-linux-gnu i386-linux-gnu aarch64-linux-gnu; do
+    "$CLANG" --target=$t $FLAGS -fno-builtin -static -Wl,-e,_start -o siglib-a-$t.elf src/sigs/main_a.c src/sigs/lib.c
+    "$CLANG" --target=$t $FLAGS -fno-builtin -static -Wl,-e,_start -s -o siglib-b-$t.elf src/sigs/main_b.c src/sigs/lib.c
+done

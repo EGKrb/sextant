@@ -28,6 +28,7 @@ class Insn:
     delay: int = 0                                     # the delay slot's address (MIPS, SPARC...)
     length: int = 0                                    # its own bytes (size without the delay slot)
     conditional: bool = False                          # a return or jump that may not happen (ARM bxne, IT)
+    pic_refs: list[int] = field(default_factory=list)  # refs made from the PIC base register (i386)
 
     @property
     def end(self):
@@ -61,6 +62,9 @@ class Processor:
         self.pointer_size = binary.bits // 8
         self.cache: dict[tuple[int, bool], Insn | None] = {}
         self.registers = {(v.space.name, v.offset, v.size): name for name, v in self.ctx.registers.items()}
+        # i386 position-independent code: EBX + constant is an address of the image
+        ebx = self.ctx.registers.get("EBX")
+        self.pic = (ebx.offset, binary.pic_base) if ebx is not None and getattr(binary, "pic_base", None) else None
 
     def _context(self, thumb: bool):
         return self.thumb if thumb and self.thumb is not None else self.ctx
@@ -127,6 +131,15 @@ class Processor:
             elif opc == OP.RETURN:
                 insn.kind = RET
                 insn.conditional = skip
+            if opc == OP.INT_ADD and self.pic and len(op.inputs) == 2:
+                regs = [v for v in op.inputs if v.space.name == "register" and v.offset == self.pic[0] and v.size == 4]
+                consts = [v for v in op.inputs if v.space.name == "const"]
+                if regs and consts:
+                    r = (self.pic[1] + consts[0].offset) & 0xFFFFFFFF
+                    if b.is_mapped(r) and r not in insn.refs:
+                        insn.refs.append(r)
+                        insn.pic_refs.append(r)
+                    continue
             # constants and direct memory operands that name the image
             for v in list(op.inputs) + ([op.output] if op.output is not None else []):
                 name = v.space.name
@@ -140,6 +153,24 @@ class Processor:
         if insn.end in insn.refs and insn.kind in (CALL, ICALL):
             insn.refs.remove(insn.end)
         return insn
+
+    def registers_used(self, address: int, thumb: bool = False) -> tuple[set, set]:
+        """(registers read, registers written) by the instruction at address, as (offset, size) pairs"""
+        b = self.binary
+        try:
+            tx = self._context(thumb).translate(b.read(address, self.MAX), address, 0, 0, 1)
+        except Exception:
+            return set(), set()
+        reads, writes = set(), set()
+        for op in tx.ops[1:]:
+            if op.opcode == OP.IMARK:
+                break
+            for v in op.inputs:
+                if v.space.name == "register":
+                    reads.add(v.offset)
+            if op.output is not None and op.output.space.name == "register":
+                writes.add(op.output.offset)
+        return reads, writes
 
     def register_name(self, space: str, offset: int, size: int) -> str:
         return self.registers.get((space, offset, size), f"{space}:{offset:x}")

@@ -175,6 +175,33 @@ class Program:
         except typesys.CParseError:
             return None
 
+    # ----------------------------------------------------------------------------------- signatures ---
+    def apply_signatures(self, sigs, rename: bool = True) -> dict[int, str]:
+        """name the functions that signatures recognize (sigs: a SignatureSet or a .sxsig path); their
+        prototypes come along when the signature has one. Returns {address: name}."""
+        from . import signatures
+        if isinstance(sigs, str):
+            sigs = signatures.SignatureSet.load(sigs)
+        found = signatures.find(self, sigs)
+        out = {}
+        for a, m in sorted(found.items()):
+            name = m.signature.name
+            out[a] = name
+            if not rename:
+                continue
+            self.db.set_name(a, name)
+            if m.signature.library:
+                self.db.set_comment(a, f"library: {m.signature.library}", "func")
+            if m.signature.decl and a not in self.prototypes():
+                try:
+                    self.types.parse_prototype(m.signature.decl)
+                    self.db.set_prototype(a, m.signature.decl)
+                except typesys.CParseError:
+                    pass
+        if rename and out:
+            self._changed()
+        return out
+
     # ---------------------------------------------------------------------------------------- types ---
     def _type_library(self, source: str) -> typesys.TypeLibrary:
         lib = typesys.TypeLibrary(typesys.DataModel.for_binary(self.binary))

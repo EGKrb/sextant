@@ -50,6 +50,7 @@ class Binary:
     sizes: dict[int, int] = field(default_factory=dict)            # the size of a symbol, when the file gives it
     constant: list[tuple[int, int]] = field(default_factory=list)  # writable ranges fixed once loaded (start, size)
     local_entries: dict[int, int] = field(default_factory=dict)    # PowerPC64 ELFv2: local entry -> the function
+    pic_base: int | None = None      # i386 ELF: the address EBX holds in position-independent code (the GOT)
     functions: set[int] = field(default_factory=set)               # addresses known to start a function
     imports: list[Import] = field(default_factory=list)
     exports: dict[int, str] = field(default_factory=dict)
@@ -270,6 +271,10 @@ def _load_elf(path: str, b: lief.ELF.Binary, data: bytes, base: int | None) -> B
     for s in b.sections:
         if s.name in (".got", ".got2", ".toc", ".data.rel.ro") and s.size and s.virtual_address:
             out.constant.append((s.virtual_address + shift, s.size))
+    if language.startswith("x86:LE:32"):
+        got = next((s for s in b.sections if s.name == ".got.plt"), None) or             next((s for s in b.sections if s.name == ".got"), None)
+        if got is not None and got.virtual_address:
+            out.pic_base = got.virtual_address + shift
     for r in b.relocations:
         if r.has_symbol and r.symbol.name and r.address and r.symbol.shndx == 0:
             out.imports.append(Import(r.address + shift, r.symbol.name, ""))

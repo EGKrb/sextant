@@ -75,6 +75,15 @@ def main(argv=None):
             help="the project's C types (struct, union, enum, typedef)")
     command("settype", (["where"], {}), (["type"], {}), help="the type of the data at an address (\"\" removes it)")
     command("prototype", (["where"], {}), (["decl"], {}), help="a function's C prototype (\"\" removes it)")
+    command("sigapply", (["sigs"], {"nargs": "+", "metavar": "SIGFILE"}),
+            (["--dry-run"], {"action": "store_true", "help": "show the matches without renaming"}),
+            help="name the functions that signature files (.sxsig) recognize")
+    mk = sub.add_parser("sigmake", help="make a signature file from binaries that have names")
+    mk.add_argument("output", help="the .sxsig file to write")
+    mk.add_argument("files", nargs="+", help="binaries with symbols (their .sxdb names count too)")
+    mk.add_argument("--name", default="", help="the library's name (shown on the functions found)")
+    mk.add_argument("--prefix", action="append", help="only the functions whose names start with this")
+    mk.add_argument("--add", action="store_true", help="add to the signatures already in the output file")
     command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
             help="run a Python script with `program` (the opened binary)")
     command("gui", help="open the window")
@@ -87,6 +96,23 @@ def main(argv=None):
     if args.command is None:
         ap.print_help()
         return 1
+    if args.command == "sigmake":
+        from . import signatures
+        programs = [Program.open(f) for f in args.files]
+        try:
+            include = (lambda n: any(n.startswith(x) for x in args.prefix)) if args.prefix else None
+            sigs = signatures.make(programs, name=args.name or os.path.splitext(os.path.basename(args.output))[0],
+                                   include=include)
+        finally:
+            for prog in programs:
+                prog.close()
+        if args.add and os.path.exists(args.output):
+            old = signatures.SignatureSet.load(args.output)
+            old.merge(sigs)
+            sigs = old
+        sigs.save(args.output)
+        print(f"{args.output}: {len(sigs)} signatures ({sigs.processor})")
+        return 0
     if args.command == "gui":
         from .gui.app import run
         return run(args.file, db=args.db, language=args.language, base=int(args.base, 16) if args.base else None)
@@ -156,6 +182,12 @@ def main(argv=None):
             if f is None:
                 raise SystemExit(f"{args.where}: not in a function")
             p.set_prototype(f.start, args.decl or None)
+        elif c == "sigapply":
+            for path in args.sigs:
+                found = p.apply_signatures(path, rename=not args.dry_run)
+                for a, name in sorted(found.items()):
+                    print(f"{a:#x}  {name}")
+                print(f"{path}: {len(found)} function(s) recognized")
         elif c == "script":
             sys.argv = [args.script] + list(args.args or [])
             import sextant

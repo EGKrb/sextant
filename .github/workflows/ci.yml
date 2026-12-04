@@ -23,7 +23,7 @@ jobs:
         run: python -m pytest -q
       - name: Release archive
         run: python tools/make_release.py
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: sextant-win64
           path: dist/*.zip

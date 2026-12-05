@@ -21,7 +21,8 @@ and Qt (PySide6) for the window.
 | **Analysis** | recursive descent from entry points, exports, symbols (ELF, Mach-O, the COFF table of MinGW programs) and exception tables; tail calls; no-return functions; jump tables; import thunks; Thumb functions; delay slots; conditional returns (ARM IT blocks); PowerPC64 local entry points; position-independent i386 code; ASCII and UTF-16 strings; cross-references |
 | **Types** | C declarations (struct, union, enum, typedef, function pointers, bit fields, `#pragma pack`, `__attribute__((packed))`) laid out for the binary's data model; types on data (structures shown field by field in the listing) and function prototypes |
 | **System prototypes** | 14,700 Windows functions (x64; 9,700 for 32-bit) with their 17,700 types, and 2,900 C library and POSIX functions, taken from the MinGW-w64 and glibc headers: imports and recognized library functions get their prototypes in the listing and the decompiler (`hFile = CreateFileW(L"...", 0x80000000, 1, (LPSECURITY_ATTRIBUTES)0x0, 3, 0x80, (HANDLE)0x0)`) |
-| **Signatures** | 37,600 signatures shipped for common libraries (see below); `.sxsig` files made from static libraries (`.a`, `.lib`, `.o`, `.obj`, whose relocations show what the link changes) or from binaries that have names; functions recognized in stripped binaries, including those the analysis had not found |
+| **Signatures** | 332,000 signatures of common libraries, several versions of each, for the usual toolchains (MinGW-w64 with Clang or GCC, Windows x64 and x86; glibc-based Linux x86-64 and ARM64; see below); the Visual C++ runtime's made on your machine from your Visual Studio, the first time a Visual C++ program needs them; functions of other versions recognized by their similar code; `.sxsig` files made from static libraries (`.a`, `.lib`, `.o`, `.obj`, whose relocations show what the link changes) or from binaries that have names; functions found in stripped binaries, including those the analysis had not found |
+| **C++ run-time type information** | Visual C++ classes: type descriptors, object locators and virtual function tables named (`??_7bad_alloc@std@@6B@`), which also tells look-alike functions apart |
 | **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings, the types and prototypes; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers (imports with their prototype), typed data, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
@@ -103,6 +104,8 @@ sextant xrefs program.exe CreateFileW
 sextant rename program.exe 0x140001000 parse_options
 sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
 sextant sigapply stripped.exe --bundled
+sextant sigmsvc
+sextant sigupdate
 sextant sigmake mylib.sxsig mylib.lib --name mylib
 sextant sigapply stripped.exe mylib.sxsig
 sextant types program.exe --add structs.h
@@ -151,34 +154,38 @@ checked against clang's.
 | `windows-x86.sxtl` | 9,659 | the same headers, i686 target (calling conventions included) |
 | `libc-x86_64.sxtl` | 2,912 | glibc headers (C library, POSIX, sockets, threads, `dlfcn`, `mman`...) |
 
-The signatures are made from the static libraries of these packages (`tools/make_bundled_sigs.py`). They recognize
-functions linked statically from the same library builds; programs built with Microsoft's compiler use other runtime
-libraries: make their signatures from your Visual Studio's `.lib` files with `sextant sigmake`.
+### Signatures of libraries
 
-| File | Signatures | Library | Licence | Built from |
-|---|---|---|---|---|
-| `mingw-crt-x64` | 787 | MinGW-w64 C runtime (UCRT and MSVCRT parts, winpthreads, startup code) | ZPL-2.1 / public domain, MIT | MSYS2 CLANG64 crt 14.0.0, winpthreads 14.0.0 |
-| `llvm-runtimes-x64` | 2,431 | LLVM libc++, libc++abi, libunwind, compiler-rt builtins | Apache-2.0 WITH LLVM-exception | MSYS2 CLANG64 23.1.4 |
-| `openssl-x64` | 11,632 | OpenSSL libcrypto and libssl | Apache-2.0 | MSYS2 CLANG64 openssl 3.6.5 |
-| `sqlite3-x64` | 2,224 | SQLite | public domain | MSYS2 CLANG64 sqlite3 3.54.0 |
-| `libxml2-x64` | 2,083 | libxml2 | MIT | MSYS2 CLANG64 libxml2 2.15.4 |
-| `curl-x64` | 1,820 | libcurl | curl | MSYS2 CLANG64 curl 8.23.0 |
-| `zstd-x64` | 740 | Zstandard | BSD-3-Clause | MSYS2 CLANG64 zstd 1.5.7 |
-| `libiconv-x64` | 451 | GNU libiconv | LGPL-2.1-or-later | MSYS2 CLANG64 libiconv 1.19 |
-| `xz-x64` | 318 | liblzma | 0BSD | MSYS2 CLANG64 xz 5.8.4 |
-| `expat-x64` | 313 | Expat | MIT | MSYS2 CLANG64 expat 2.9.0 |
-| `pcre2-x64` | 259 | PCRE2 (8-bit) | BSD-3-Clause WITH PCRE2-exception | MSYS2 CLANG64 pcre2 10.49 |
-| `brotli-x64` | 207 | Brotli | MIT | MSYS2 CLANG64 brotli 1.2.1 |
-| `zlib-x64` | 123 | zlib | Zlib | MSYS2 CLANG64 zlib 1.3.2 |
-| `libffi-x64` | 47 | libffi | MIT | MSYS2 CLANG64 libffi 3.8.0 |
-| `bzip2-x64` | 38 | bzip2 | bzip2-1.0.6 | MSYS2 CLANG64 bzip2 1.0.8 |
-| `glibc-x86_64` | 7,000 | GNU C Library (libc, libm, libmvec, libpthread, librt, libdl, libresolv, libutil) | LGPL-2.1-or-later | Ubuntu libc6-dev 2.43 |
-| `gcc-runtimes-x86_64` | 6,684 | libstdc++, libsupc++, libgcc, libgcc_eh, libatomic, libgomp, libquadmath | GPL-3.0-or-later WITH GCC-exception-3.1 | Ubuntu GCC 15.2.0 |
-| `pcre2-x86_64` | 279 | PCRE2 (8-bit) | BSD-3-Clause WITH PCRE2-exception | Ubuntu libpcre2-dev 10.46 |
-| `zlib-x86_64` | 122 | zlib | Zlib | Ubuntu zlib1g-dev 1.3.1 |
-| `libffi-x86_64` | 67 | libffi | MIT | Ubuntu libffi-dev 3.5.2 |
+The signature pack is published apart from the sources (it is too large for git), as the
+[`signatures-…` releases](https://github.com/EGKrb/sextant/releases?q=signatures): the installer and the release
+archive hold it, `sextant sigupdate` (or *File > Download library signatures*) downloads it. Its `SOURCES.md` lists
+every package and version it was made from, with their licences. `tools/fetch_libraries.py` and
+`tools/make_bundled_sigs.py --pack` make it again.
 
-`sextant/data/sigs/index.json` lists the same with the exact package versions.
+| Toolchain | Libraries | Versions |
+|---|---|---|
+| Windows x64, Clang (MSYS2 CLANG64) | MinGW-w64 runtime, LLVM libc++/libunwind/compiler-rt, OpenSSL, SQLite, curl, libxml2, zstd, xz, bzip2, zlib, Expat, PCRE2, Brotli, libffi, libiconv | 2 to 3 per library |
+| Windows x64, GCC (MSYS2 UCRT64 and MINGW64) | the same, with the GCC runtimes (libstdc++, libgcc, libgomp...) instead of LLVM's | 2 to 3 per library |
+| Windows x86, GCC (MSYS2 MINGW32) | the same as GCC x64 | 2 to 3 per library |
+| Linux x86-64 (Ubuntu builds) | glibc 2.23 to 2.44, GCC 9 to 15 runtimes, OpenSSL, SQLite, zstd, xz, bzip2, zlib, Expat, PCRE2, libffi | up to 9 (glibc) |
+| Linux ARM64 (Debian builds) | the same as Linux x86-64 | 3 to 5 |
+
+Sextant picks the files that fit the binary: its processor and platform, and the toolchain its file points to
+(Microsoft's linker leaves a "Rich" header; GCC keeps `.eh_frame`; the C runtime it imports).
+
+**Visual C++.** Microsoft's runtime libraries are not redistributable, so their signatures are not in the pack:
+Sextant makes them on your machine, from every Visual Studio or Build Tools installed (each MSVC toolset and
+architecture: `libcmt`, `libvcruntime`, `libcpmt`, `libconcrt`, `msvcrt`, `msvcprt`, the debug builds, and the
+Windows SDK's Universal CRT), the first time a program built with Visual C++ needs them (about 20 seconds per
+toolset; `sextant sigmsvc` does it beforehand). They go to `%LOCALAPPDATA%\Sextant\sigs`. On a test program
+linked statically (`/MT`), 434 of its 581 x64 runtime functions and 473 of its 647 x86 ones get their names, all
+right; most of the rest are functions of a few bytes or several functions folded into one by the linker.
+
+**Other versions.** A signature matches a function byte for byte (the bytes the link changes aside). For a
+version of a library that is not in the pack, Sextant also compares the sequence of instructions: a function whose
+code is at least 80% the same as one signature's, and like no other one's, gets its name, with the comment
+*similar code, NN%*. A program linking zlib 1.3.1, with signatures of zlib 1.3.2 only: 14 functions by their bytes,
+48 with similar code, none wrong.
 
 ## How it works
 
@@ -188,8 +195,9 @@ libraries: make their signatures from your Visual Studio's `.lib` files with `se
 - `sextant/analysis.py` finds the functions, their basic blocks, the cross-references and the strings.
 - `sextant/typesys.py` parses C declarations, lays the types out for the binary's data model, and loads the system
   prototypes a program needs from the `.sxtl` libraries.
-- `sextant/signatures.py` makes and applies the function signatures; `sextant/objfile.py` reads static libraries
-  and object files (COFF, including /bigobj, and ELF).
+- `sextant/signatures.py` makes and applies the function signatures (bytes, calls, virtual function tables,
+  similar code); `sextant/objfile.py` reads static libraries and object files (COFF, including /bigobj, and ELF);
+  `sextant/msvc.py` makes the Visual C++ runtime's signatures from the Visual Studio installed here.
 - `sextant/decompiler.py` drives `sextant-decomp` (`native/decomp_server.cpp`): the image, the import stand-ins, the
   names, the types and prototypes, the read-only ranges and the processor context are sent over a pipe and the
   decompiler answers with C.
@@ -197,6 +205,7 @@ libraries: make their signatures from your Visual Studio's `.lib` files with `se
   recomputed at each opening (it takes seconds) and only your changes are stored.
 - `sextant/debugger.py` is the Windows debugger (Win32 debugging API), `sextant/remote.py` the GDB protocol client.
 - `sextant/gui/` is the window; `sextant/gui/layout.py` lays the graphs out.
+- `tools/fetch_libraries.py` downloads the libraries of the signature pack, `tools/make_bundled_sigs.py` makes it.
 - `packaging/` builds the installer: `make_setup.ps1` runs PyInstaller (`sextant.spec`) then NSIS (`sextant.nsi`).
 
 ## Tests
@@ -211,7 +220,9 @@ big and little endian, PowerPC, PowerPC64, RISC-V 32/64, Mach-O x86-64 and ARM64
 tests check the functions found, the strings, the listing and the decompiled C on each of them, the project file,
 raw images, the command line and the graph layout. A program with a linked list (x86-64 and ARM) checks the types;
 a small library linked into two programs (one with symbols, one stripped; x86-64, i386, AArch64) the signatures; a
-program linking zlib statically (with and without its symbols) the shipped signatures; Windows programs without C
+program linking zlib statically (with and without its symbols) the shipped signatures; a program linking zlib
+1.3.1 with signatures of zlib 1.3.2 the recognition of similar code; Visual C++ programs (x64 and x86, `/MT`, with
+the linker's map) the run-time type information and the Visual C++ signatures; Windows programs without C
 library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
 QEMU and gdbserver when they are installed, and a GDB server written in the tests the protocol everywhere.
 

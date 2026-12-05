@@ -7,3 +7,6 @@ __pycache__/
 /dist/
 *.egg-info/
 /packaging/version.txt
+/sextant/data/sigs/*.sxsig
+/sextant/data/sigs/index.json
+/sextant/data/sigs/SOURCES.md

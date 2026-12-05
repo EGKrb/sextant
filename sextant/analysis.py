@@ -108,6 +108,9 @@ class Analysis:
             if progress and count % 200 == 0:
                 progress(count)
         self._thunks()
+        self.classes: dict[int, str] = {}          # vtable -> class name (C++ run-time type information)
+        if self.binary.format == "PE":
+            self._msvc_rtti()
         self._strings()
         self._sorted = sorted(self.insns)
         return self
@@ -237,6 +240,10 @@ class Analysis:
             last = insns[-1]
             if last.kind != IJUMP:
                 continue
+            # x86: a thunk is the jump alone (a function that first loads an argument is a wrapper)
+            if self.binary.processor == "x86" and any(
+                    i.mnemonic.split(".")[0] not in ("endbr64", "endbr32", "nop", "bnd") for i in insns[:-1]):
+                continue
             for r in [r for i in insns for r in i.refs]:
                 imp = self.imports.get(r)
                 if imp:
@@ -245,6 +252,72 @@ class Analysis:
                         f.name = imp.name if self.binary.format == "PE" else f"{imp.name}@plt" if self.binary.format == "ELF" else imp.name
                     f.noreturn = self._is_noreturn_name(imp.name)
                     break
+
+    # ------------------------------------------------------------------------------------------- RTTI ---
+    def _msvc_rtti(self):
+        """Visual C++ run-time type information: the type descriptors (".?AVname@@"), the complete object
+        locators that point to them, and the virtual function tables after a pointer to a locator. They get
+        the names Microsoft's compiler gives them (??_R0, ??_R4, ??_7)."""
+        b = self.binary
+        psize = b.bits // 8
+        order = "little"
+        data_segments = [s for s in b.segments if s.read and s.filesize and not s.execute and s.name != "HEADER"]
+        descriptors = {}                                 # address -> class name ("bad_alloc@std@@")
+        for seg in data_segments:
+            raw = b.data[seg.offset:seg.offset + min(seg.size, seg.filesize)]
+            for marker in (b".?AV", b".?AU"):
+                start = 0
+                while True:
+                    i = raw.find(marker, start)
+                    if i < 0:
+                        break
+                    start = i + 4
+                    end = raw.find(b"\x00", i)
+                    if end < 0 or end - i > 512:
+                        continue
+                    name = raw[i + 4:end].decode("latin-1")
+                    td = seg.start + i - 2 * psize
+                    if name.endswith("@@") and b.is_mapped(td):
+                        descriptors[td] = name
+        if not descriptors:
+            return
+        locators = {}                                    # address -> (class name, offset in the object)
+        for seg in data_segments:
+            raw = b.data[seg.offset:seg.offset + min(seg.size, seg.filesize)]
+            for i in range(0, len(raw) - 24, 4):
+                sig = int.from_bytes(raw[i:i + 4], order)
+                if psize == 8:
+                    if sig != 1:
+                        continue
+                    td = b.base + int.from_bytes(raw[i + 12:i + 16], order)
+                    self_rva = int.from_bytes(raw[i + 20:i + 24], order)
+                    if td not in descriptors or b.base + self_rva != seg.start + i:
+                        continue
+                else:
+                    if sig != 0:
+                        continue
+                    td = int.from_bytes(raw[i + 12:i + 16], order)
+                    if td not in descriptors:
+                        continue
+                offset = int.from_bytes(raw[i + 4:i + 8], order)
+                locators[seg.start + i] = (descriptors[td], offset)
+        for td, name in descriptors.items():
+            self.names.setdefault(td, f"??_R0?AV{name}@8")
+        for col, (name, offset) in locators.items():
+            if offset == 0:
+                self.names.setdefault(col, f"??_R4{name}6B@")
+        for seg in data_segments:
+            raw = b.data[seg.offset:seg.offset + min(seg.size, seg.filesize)]
+            for i in range(0, len(raw) - psize + 1, psize):
+                v = int.from_bytes(raw[i:i + psize], order)
+                if v in locators:
+                    vtable = seg.start + i + psize
+                    name, offset = locators[v]
+                    self.classes[vtable] = name
+                    if offset == 0:
+                        self.names.setdefault(vtable, f"??_7{name}6B@")
+                    else:
+                        self.names.setdefault(vtable, f"??_7{name}6B@_{offset:x}")
 
     # ---------------------------------------------------------------------------------------- strings ---
     _ascii = re.compile(rb"[\x20-\x7e\t\r\n]{4,}\x00")

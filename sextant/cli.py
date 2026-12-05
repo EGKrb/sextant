@@ -76,9 +76,17 @@ def main(argv=None):
     command("settype", (["where"], {}), (["type"], {}), help="the type of the data at an address (\"\" removes it)")
     command("prototype", (["where"], {}), (["decl"], {}), help="a function's C prototype (\"\" removes it)")
     command("sigapply", (["sigs"], {"nargs": "*", "metavar": "SIGFILE"}),
-            (["--bundled"], {"action": "store_true", "help": "the signatures shipped with Sextant for this binary"}),
+            (["--bundled"], {"action": "store_true", "help": "the signatures shipped with Sextant for this binary, "
+                                                             "and those of the Visual C++ installed here"}),
+            (["--all-toolchains"], {"action": "store_true", "help": "with --bundled: every toolchain's signatures, "
+                                                                    "not only those the file points to"}),
             (["--dry-run"], {"action": "store_true", "help": "show the matches without renaming"}),
             help="name the functions that signature files (.sxsig) recognize")
+    sub.add_parser("sigupdate", help="download the latest pack of library signatures (the installer has it)")
+    ms = sub.add_parser("sigmsvc", help="make the signatures of the Visual C++ runtime installed here "
+                                        "(also done when a Visual C++ program first needs them)")
+    ms.add_argument("--force", action="store_true", help="make them again")
+    ms.add_argument("--list", action="store_true", help="only list the toolsets found")
     mk = sub.add_parser("sigmake", help="make a signature file from binaries that have names")
     mk.add_argument("output", help="the .sxsig file to write")
     mk.add_argument("files", nargs="+", help="binaries with symbols (their .sxdb names count too)")
@@ -109,6 +117,23 @@ def main(argv=None):
     if args.command is None:
         ap.print_help()
         return 1
+    if args.command == "sigupdate":
+        from . import signatures
+        signatures.download_pack(print)
+        return 0
+    if args.command == "sigmsvc":
+        from . import msvc
+        found = msvc.toolsets()
+        if not found:
+            print("no Visual Studio or Build Tools with the C++ libraries found")
+            return 1
+        for t in found:
+            state = "made" if msvc.made(t) else "not made"
+            print(f"Visual C++ {t.version} {t.arch} ({state}): {t.folder}" + (f", UCRT {t.sdk}" if t.sdk else ""))
+        if not args.list:
+            msvc.make_all(progress=print, force=args.force)
+        print(f"signatures in {msvc.cache_dir()}")
+        return 0
     if args.command == "sigmake":
         from . import signatures
         programs = [Program.open(f) for f in args.files]
@@ -198,11 +223,14 @@ def main(argv=None):
         elif c == "sigapply":
             if args.bundled:
                 from . import signatures
-                found = p.apply_bundled_signatures(rename=not args.dry_run)
+                found = p.apply_bundled_signatures(rename=not args.dry_run, progress=print,
+                                                   all_toolchains=args.all_toolchains)
                 for a, name in sorted(found.items()):
                     print(f"{a:#x}  {name}")
-                names = ", ".join(f["name"] for f in signatures.bundled(b)) or "none for this binary"
-                print(f"Sextant's signatures ({names}): {len(found)} function(s) recognized")
+                names = ", ".join(f["name"] for f in signatures.bundled(b, args.all_toolchains)) or                     "none for this binary" + ("" if signatures.bundled() else ": no signature pack, see sigupdate")
+                similar = sum(1 for a in found if "similar code" in (p.comment(a, "func") or ""))
+                print(f"Sextant's signatures ({names}): {len(found)} function(s) recognized"
+                      + (f", {similar} of them by similar code" if similar else ""))
             for path in args.sigs:
                 found = p.apply_signatures(path, rename=not args.dry_run)
                 for a, name in sorted(found.items()):

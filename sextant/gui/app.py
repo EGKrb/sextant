@@ -171,6 +171,7 @@ class MainWindow(QMainWindow):
         self._act(f, "&Export listing...", self.export_listing)
         self._act(f, "Apply Sextant's si&gnatures", self.apply_bundled_signatures)
         self._act(f, "Apply &signatures...", self.apply_signatures)
+        self._act(f, "&Download library signatures", self.download_signatures)
         self._act(f, "&Make signatures...", self.make_signatures)
         f.addSeparator()
         self._act(f, "E&xit", self.close, "Alt+X")
@@ -615,23 +616,39 @@ class MainWindow(QMainWindow):
         if not p:
             return
         from .. import signatures
-        files = signatures.bundled(p.binary)
-        if not files:
-            self.console.log("no signatures shipped for this processor and platform")
-            return
+        def progress(text):
+            self.console.log(text)
+            QApplication.processEvents()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            found = p.apply_bundled_signatures()
+            found = p.apply_bundled_signatures(progress=progress)
         finally:
             QApplication.restoreOverrideCursor()
+        files = signatures.bundled(p.binary)
+        if not files:
+            self.console.log("no signatures for this processor and platform" if signatures.bundled() else
+                             "no signature pack: File > Download library signatures")
+            return
         self.console.log(f"{len(found)} function(s) recognized ({', '.join(f['name'] for f in files)})")
         by_lib = {}
         for a, name in found.items():
             lib = (p.comment(a, "func") or "").removeprefix("library: ")
+            lib = lib.split(" (similar")[0] + (" (similar code)" if "similar" in lib else "")
             by_lib[lib] = by_lib.get(lib, 0) + 1
         for lib, n in sorted(by_lib.items()):
             self.console.log(f"  {lib}: {n}")
         self.refresh()
+
+    def download_signatures(self):
+        """the latest signature pack published with Sextant (the installer has one already)"""
+        from .. import signatures
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            signatures.download_pack(lambda t: (self.console.log(t), QApplication.processEvents()))
+        except Exception as e:
+            QMessageBox.warning(self, "Signatures", f"the download failed: {e}")
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def make_signatures(self):
         """signatures of this binary's named functions (to recognize them elsewhere)"""

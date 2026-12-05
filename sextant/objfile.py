@@ -19,6 +19,10 @@ class ObjFunction:
     calls: list[tuple[int, str]] = field(default_factory=list)   # (offset of the instruction, callee)
     language: str = ""                # Ghidra language id ("x86:LE:64:default")
     member: str = ""                  # the archive member it came from
+    origin: tuple = ()                # (member, section, offset): names with the same origin are aliases
+    refs: list[tuple[int, str]] = field(default_factory=list)    # (offset in the function, vtable named there)
+    origin: tuple = ()                # (member, section, offset): names with the same origin are aliases
+    refs: list[tuple[int, str]] = field(default_factory=list)    # (offset in the function, vtable named there)
 
 
 # ------------------------------------------------------------------------------------------------ archives ---
@@ -54,6 +58,7 @@ def archive_members(data: bytes):
 
 
 # ---------------------------------------------------------------------------------------------------- COFF ---
+VTABLE_PREFIXES = ("??_7", "_ZTV")       # virtual function tables (Microsoft, Itanium): they tell look-alikes apart
 COFF_MACHINES = {0x8664: "x86:LE:64:default", 0x14C: "x86:LE:32:default", 0xAA64: "AARCH64:LE:64:v8A",
                  0x1C4: "ARM:LE:32:v8T"}
 BIGOBJ_CLASS = bytes.fromhex("c7a1bad1eebaa94baf20faf66aa4dcb8")
@@ -134,6 +139,7 @@ def coff_functions(data: bytes, member: str = "") -> list[ObjFunction]:
         body = data[rptr:rptr + rsize]
         mask = bytearray([1]) * len(body)
         callers = {}
+        vtables = {}
         for k in range(nrel):
             ro = relptr + k * 10
             va, symidx, rtype = struct.unpack_from("<IIH", data, ro)
@@ -143,25 +149,41 @@ def coff_functions(data: bytes, member: str = "") -> list[ObjFunction]:
             for j in range(max(va - before, 0), min(va + size, len(mask))):
                 mask[j] = 0
             target = symbols[symidx] if symidx < len(symbols) else None
+            if target is not None and target[0].startswith(VTABLE_PREFIXES):
+                vtables[va] = target[0]
             if target is not None and machine in (0x8664, 0x14C):
                 tname = target[0]
                 if va >= 1 and body[va - 1] in (0xE8, 0xE9):
-                    callers[va - 1] = tname
+                    callers[va - 1] = _clean(tname, machine)
                 elif va >= 2 and body[va - 2:va] in (b"\xff\x15", b"\xff\x25"):
-                    callers[va - 2] = tname.removeprefix("__imp_")
+                    callers[va - 2] = _clean(tname.removeprefix("__imp_"), machine)
         funcs = sorted(set(funcs))
         for idx, (value, fname) in enumerate(funcs):
             end = funcs[idx + 1][0] if idx + 1 < len(funcs) else len(body)
             if end <= value:
                 continue
             calls = sorted((o - value, n) for o, n in callers.items() if value <= o < end)
-            out.append(ObjFunction(_clean(fname, machine), body[value:end], mask[value:end], calls, language, member))
+            refs = sorted((o - value, n) for o, n in vtables.items() if value <= o < end)
+            out.append(ObjFunction(_clean(fname, machine), body[value:end], mask[value:end], calls, language, member,
+                                   (member, secnum, value), refs))
     return out
 
 
 def _clean(name: str, machine: int) -> str:
-    """the C name of a symbol (32-bit Windows adds "_" and "@n")"""
-    if machine == 0x14C and name.startswith("_") and not name.startswith("__"):
+    """the C name of a symbol: 32-bit Windows adds "_" to C names, "@n" to __stdcall ones and writes
+    __fastcall ones "@name@n"; C++ names ("?...") stay as they are"""
+    if machine == 0x14C:
+        return undecorate_x86(name)
+    return name
+
+
+def undecorate_x86(name: str) -> str:
+    if name.startswith("?"):
+        return name
+    if name.startswith("@") and "@" in name[1:]:
+        base, n = name[1:].rsplit("@", 1)
+        return base if n.isdigit() else name
+    if name.startswith("_"):
         name = name[1:]
         if "@" in name and name.rsplit("@", 1)[1].isdigit():
             name = name.rsplit("@", 1)[0]
@@ -169,12 +191,24 @@ def _clean(name: str, machine: int) -> str:
 
 
 # ----------------------------------------------------------------------------------------------------- ELF ---
+def _lief_takes_bytes() -> bool:
+    try:
+        import lief
+        lief.ELF.parse(b"ELF")
+        return True
+    except TypeError:
+        return False
+    except Exception:
+        return True
+
+
+_LIEF_BYTES = _lief_takes_bytes()
 ELF_MACHINES = {62: ("x86:LE:64:default", None), 3: ("x86:LE:32:default", None), 183: ("AARCH64:LE:64:v8A", None)}
 
 
 def elf_functions(data: bytes, member: str = "") -> list[ObjFunction]:
     import lief
-    b = lief.ELF.parse(list(data))
+    b = lief.ELF.parse(memoryview(data).tolist() if False else data) if _LIEF_BYTES else lief.ELF.parse(list(data))
     if b is None or b.header.file_type != lief.ELF.Header.FILE_TYPE.REL:
         return []
     machine = int(b.header.machine_type.value) if hasattr(b.header.machine_type, "value") else int(b.header.machine_type)
@@ -183,16 +217,20 @@ def elf_functions(data: bytes, member: str = "") -> list[ObjFunction]:
         return []
     language = lang[0]
     sections = list(b.sections)
+    position = {(s.name, s.offset, s.size): i for i, s in enumerate(sections)}
+    contents: dict[int, bytes] = {}
     masks = {}
     callers: dict[int, dict] = {}
     for r in b.relocations:
         sec = r.section
         if sec is None:
             continue
-        idx = sections.index(sec) if sec in sections else None
+        idx = position.get((sec.name, sec.offset, sec.size))
         if idx is None:
             continue
-        body = bytes(sec.content)
+        body = contents.get(idx)
+        if body is None:
+            body = contents[idx] = bytes(sec.content)
         m = masks.setdefault(idx, bytearray([1]) * len(body))
         off = r.address
         size = max((r.size or 32) // 8, 1)
@@ -216,13 +254,16 @@ def elf_functions(data: bytes, member: str = "") -> list[ObjFunction]:
         if sym.shndx >= len(sections):
             continue
         sec = sections[sym.shndx]
-        body = bytes(sec.content)
+        body = contents.get(sym.shndx)
+        if body is None:
+            body = contents[sym.shndx] = bytes(sec.content)
         start, end = sym.value, min(sym.value + sym.size, len(body))
         if end <= start:
             continue
         m = masks.get(sym.shndx, bytearray([1]) * len(body))
         calls = sorted((o - start, n) for o, n in callers.get(sym.shndx, {}).items() if start <= o < end)
-        out.append(ObjFunction(sym.name, body[start:end], m[start:end], calls, language, member))
+        out.append(ObjFunction(sym.name, body[start:end], m[start:end], calls, language, member,
+                               (member, sym.shndx, start)))
     return out
 
 

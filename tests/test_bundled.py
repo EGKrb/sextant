@@ -54,16 +54,25 @@ def test_imports_typed_in_decompiler(tmp_path):
 def test_bundled_index():
     files = signatures.bundled()
     names = {f["name"] for f in files}
-    assert {"mingw-crt-x64", "zlib-x64", "openssl-x64", "glibc-x86_64", "gcc-runtimes-x86_64"} <= names
+    for env in ("clang64", "gcc64", "mingw32"):
+        assert {f"mingw-crt-{env}", f"zlib-{env}", f"openssl-{env}"} <= names
+    assert {"gcc-runtimes-gcc64", "gcc-runtimes-mingw32", "llvm-runtimes-clang64"} <= names
+    for arch in ("x86_64", "arm64"):
+        assert {f"glibc-linux-{arch}", f"gcc-runtimes-linux-{arch}", f"zlib-linux-{arch}"} <= names
     for f in files:
-        assert f["licence"] and f["source"] and f["signatures"] > 0
-        assert f["processor"] in ("x86:LE:64",)
+        if f.get("local"):
+            continue                    # made on this machine (Visual C++)
+        assert f["licence"] and f["source"] and f["signatures"] > 0 and f["versions"]
+        assert f["processor"] in ("x86:LE:64", "x86:LE:32", "AARCH64:LE:64")
+    glibc = next(f for f in files if f["name"] == "glibc-linux-x86_64")
+    assert len(glibc["versions"]) >= 6                     # several releases, old ones too
 
 
 def test_bundled_signatures_name_zlib(sample):
     truth = Program.open(sample("zlibtest-x64-symbols.exe"))
     p = Program.open(sample("zlibtest-x64.exe"))
-    assert {f["name"] for f in signatures.bundled(p.binary)} >= {"zlib-x64", "mingw-crt-x64"}
+    assert {f["name"] for f in signatures.bundled(p.binary)} >= {"zlib-clang64", "mingw-crt-clang64"}
+    assert not any("msvc" in (f.get("toolchain") or ()) for f in signatures.bundled(p.binary))
     assert not any(f["platform"] == "linux" for f in signatures.bundled(p.binary))
     found = p.apply_bundled_signatures()
     assert {"compress", "uncompress", "deflate", "inflate", "crc32_z", "adler32_z"} <= set(found.values())

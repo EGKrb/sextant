@@ -34,3 +34,9 @@ done
 # its symbols
 "$CLANG" -O2 -static src/zlibtest.c -lz -o zlibtest-x64-symbols.exe
 "$CLANG" -O2 -static -s src/zlibtest.c -lz -o zlibtest-x64.exe
+# signatures of another version: zlib 1.3.1 (an older MSYS2 CLANG64 package, extracted into ./zlib-1.3.1) and
+# signatures made from zlib 1.3.2 (`sextant sigmake zlib132-clang64.sxsig .../clang64/lib/libz.a`)
+#   "$CLANG" -O2 -static -Izlib-1.3.1 src/zlibtest.c zlib-1.3.1/libz.a -o zlib131test-x64-symbols.exe
+#   "$CLANG" -O2 -static -s -Izlib-1.3.1 src/zlibtest.c zlib-1.3.1/libz.a -o zlib131test-x64.exe
+# Visual C++ programs (from a Visual Studio command prompt, x64 and x86):
+#   cl /O2 /EHsc /MT src/msvctest.cpp /Fe:msvc-x64-MT.exe /link /MAP:msvc-x64-MT.map /INCREMENTAL:NO

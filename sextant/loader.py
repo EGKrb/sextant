@@ -190,8 +190,9 @@ def _load_pe(path: str, b: lief.PE.Binary, data: bytes) -> Binary:
             sec = sections[idx - 1]
             a = base + sec.virtual_address + sym.value
             name = sym.name
-            if machine == M.I386 and name.startswith("_") and not name.startswith("__"):
-                name = name[1:].split("@")[0]
+            if machine == M.I386:
+                from .objfile import undecorate_x86
+                name = undecorate_x86(name)
             if sym.is_function or (sec.has_characteristic(C.CNT_CODE) and sym.is_external):
                 out.functions.add(a)
                 out.symbols.setdefault(a, name)

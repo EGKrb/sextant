@@ -237,7 +237,8 @@ class Program:
                 self.add_function(a)
             self.db.set_name(a, name)
             if m.signature.library:
-                self.db.set_comment(a, f"library: {m.signature.library}", "func")
+                note = f" (similar code, {m.similar:.0%})" if m.similar else ""
+                self.db.set_comment(a, f"library: {m.signature.library}{note}", "func")
             if m.signature.decl and a not in self.prototypes():
                 try:
                     self.types.parse_prototype(m.signature.decl)
@@ -248,10 +249,20 @@ class Program:
             self._changed()
         return out
 
-    def apply_bundled_signatures(self, rename: bool = True) -> dict[int, str]:
-        """the signatures shipped with Sextant for this binary's processor and platform, all at once"""
+    def apply_bundled_signatures(self, rename: bool = True, progress=None, make_msvc: bool = True,
+                                 all_toolchains: bool = False) -> dict[int, str]:
+        """the signatures shipped with Sextant for this binary's processor and platform, and for Windows programs
+        those of the Visual C++ installed here (made the first time), all at once"""
         from . import signatures
-        files = signatures.bundled(self.binary)
+        built = signatures.toolchains(self.binary)
+        if make_msvc and self.binary.format == "PE" and (all_toolchains or not built or "msvc" in built):
+            from . import msvc
+            try:
+                msvc.make_all(signatures.processor_key(self.binary), progress)
+            except Exception as e:                    # no Visual Studio, unreadable library...
+                if progress:
+                    progress(f"Visual C++ signatures: {e}")
+        files = signatures.bundled(self.binary, all_toolchains)
         if not files:
             return {}
         return self.apply_signatures(signatures.load_all([f["path"] for f in files]), rename)

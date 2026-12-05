@@ -16,6 +16,8 @@ jobs:
           python-version: "3.12"
       - name: Python packages
         run: python -m pip install pypcode lief pytest ninja PySide6 pyinstaller
+      - name: Signature pack
+        run: python tools/get_signatures.py
       - name: Build the decompiler
         shell: pwsh
         run: ./build.ps1

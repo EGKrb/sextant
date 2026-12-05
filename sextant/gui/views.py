@@ -199,7 +199,8 @@ class GraphView(QGraphicsView):
         else:
             super().wheelEvent(e)
 
-    def show_function(self, f, current: int | None = None):
+    def show_function(self, f, current: int | None = None, block_colors: dict | None = None):
+        """the graph of function f (current: the block to highlight; block_colors: block start -> colour)"""
         self.scene_.clear()
         self.boxes = {}
         self.function = f
@@ -231,7 +232,9 @@ class GraphView(QGraphicsView):
         for n, (x, yy) in pos.items():
             w, h = sizes[n]
             box = self.scene_.addRect(QRectF(x, yy, w, h), QPen(QColor("#5470a0")),
-                                      QBrush(QColor("#fff7c2" if current is not None and f.blocks[n].start <= current < f.blocks[n].end else "#ffffff")))
+                                      QBrush(QColor((block_colors or {}).get(n) or (
+                                          "#fff7c2" if current is not None and f.blocks[n].start <= current < f.blocks[n].end
+                                          else "#ffffff"))))
             box.setData(0, n)
             box.setZValue(1)
             t = QGraphicsSimpleTextItem(texts[n], box)

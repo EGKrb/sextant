@@ -82,6 +82,20 @@ def main(argv=None):
                                                                     "not only those the file points to"}),
             (["--dry-run"], {"action": "store_true", "help": "show the matches without renaming"}),
             help="name the functions that signature files (.sxsig) recognize")
+    df = sub.add_parser("diff", help="compare two versions of a program (patch diffing): the functions "
+                                      "matched, changed, added, removed")
+    df.add_argument("old")
+    df.add_argument("new")
+    df.add_argument("--function", "-f", metavar="WHERE", help="a function of the old version: its instructions "
+                                                                "side by side and its decompiled C diff")
+    df.add_argument("--html", metavar="FILE", help="write a report (an HTML page)")
+    df.add_argument("--json", metavar="FILE", help="write the matches as JSON")
+    df.add_argument("--no-c", action="store_true", help="the report without decompiled C (faster)")
+    df.add_argument("--port", action="store_true",
+                    help="give the new version (its project) the old one's names, comments and prototypes")
+    df.add_argument("--all", action="store_true", help="list the identical functions too")
+    df.add_argument("--db-old", help="the old version's project file")
+    df.add_argument("--db-new", help="the new version's project file")
     sub.add_parser("sigupdate", help="download the latest pack of library signatures (the installer has it)")
     ms = sub.add_parser("sigmsvc", help="make the signatures of the Visual C++ runtime installed here "
                                         "(also done when a Visual C++ program first needs them)")
@@ -117,6 +131,8 @@ def main(argv=None):
     if args.command is None:
         ap.print_help()
         return 1
+    if args.command == "diff":
+        return _diff(args)
     if args.command == "sigupdate":
         from . import signatures
         signatures.download_pack(print)
@@ -284,6 +300,67 @@ def main(argv=None):
             runpy.run_path(args.script, init_globals={"program": p, "sextant": sextant}, run_name="__main__")
     finally:
         p.close()
+    return 0
+
+
+def _diff(args) -> int:
+    import json
+    from . import diff
+    old = Program.open(args.old, database=args.db_old)
+    new = Program.open(args.new, database=args.db_new)
+    try:
+        d = diff.compare(old, new, lambda t: print(t, file=sys.stderr))
+        if args.function:
+            a = parse_where(old, args.function)
+            f = old.function_at(a)
+            m = d.by_old(f.start if f else a)
+            if m is None:
+                print(f"{args.function}: no match in the new version (removed)")
+                return 1
+            print(f"{m.old_name} {m.old:#x} -> {m.new_name} {m.new:#x}   {m.similarity:.0%} ({m.stage})")
+            marks = {"same": " ", "changed": "~", "removed": "-", "added": "+"}
+            for kind, o, n, oa, na in d.instruction_diff(m):
+                left = f"{oa:x}  {o}" if o is not None else ""
+                right = f"{na:x}  {n}" if n is not None else ""
+                print(f"{marks[kind]} {left:<56} {right}")
+            try:
+                lines = d.c_diff(m)
+                print()
+                print("\n".join(lines) if lines else "(the decompiled C is the same)")
+            except Exception as e:
+                print(f"(no decompiled C: {e})")
+            return 0
+        s = d.summary()
+        print(f"similarity {s['similarity']:.1%}: {s['identical']} identical, {s['changed']} changed, "
+              f"{s['removed']} removed, {s['added']} added ({s['old functions']} / {s['new functions']} functions)")
+        print("\nchanged (least alike first):")
+        for m in d.changed():
+            print(f"  {m.similarity:5.0%}  {m.old:#x} {m.old_name:<32} -> {m.new:#x} {m.new_name:<32} {m.stage}")
+        if d.removed:
+            print("\nremoved:")
+            for a in d.removed:
+                print(f"  {a:#x} {d.old_info[a].name}")
+        if d.added:
+            print("\nadded:")
+            for a in d.added:
+                print(f"  {a:#x} {d.new_info[a].name}")
+        if args.all:
+            print("\nidentical:")
+            for m in d.identical():
+                print(f"  {m.old:#x} {m.old_name:<32} -> {m.new:#x} {m.new_name:<32} {m.stage}")
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump(d.to_json(), fh, indent=1)
+        if args.html:
+            with open(args.html, "w", encoding="utf-8") as fh:
+                fh.write(diff.html_report(d, decompile=not args.no_c))
+            print(f"\nreport: {args.html}")
+        if args.port:
+            n = d.port_names()
+            print(f"\n{n} function(s) of the new version got names, comments or prototypes from the old one")
+    finally:
+        old.close()
+        new.close()
     return 0
 
 

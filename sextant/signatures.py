@@ -430,7 +430,7 @@ def function_bytes(program, f) -> tuple[bytes, bytearray] | None:
         tainted.clear()
         for a in blk.insns:
             insn = program.analysis.insns.get(a)
-            if insn is None or a >= end:
+            if insn is None or a >= end or a < start:
                 continue
             n = min(insn.size, end - a)
             lo = a - start

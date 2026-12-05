@@ -40,3 +40,11 @@ done
 #   "$CLANG" -O2 -static -s -Izlib-1.3.1 src/zlibtest.c zlib-1.3.1/libz.a -o zlib131test-x64.exe
 # Visual C++ programs (from a Visual Studio command prompt, x64 and x86):
 #   cl /O2 /EHsc /MT src/msvctest.cpp /Fe:msvc-x64-MT.exe /link /MAP:msvc-x64-MT.map /INCREMENTAL:NO
+# patch diffing: two versions of one program (the second fixes a bug, changes a constant, removes and adds a
+# function)
+for v in v1 v2; do
+    "$CLANG" --target=x86_64-linux-gnu $FLAGS -fno-builtin -static -Wl,-e,entry -o patch-$v-x86_64.elf src/patch/$v.c
+    "$CLANG" --target=x86_64-pc-windows-msvc $FLAGS -fno-builtin -Wl,/entry:entry -Wl,/subsystem:console \
+        -o patch-$v-x64.exe src/patch/$v.c
+    rm -f patch-$v-x64.lib
+done

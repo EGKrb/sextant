@@ -28,6 +28,7 @@ petit serveur), [LIEF](https://lief.re) pour les formats de fichiers et Qt (PySi
 | **Listing** | segments, en-têtes de fonctions, étiquettes, instructions avec les noms dans leurs opérandes, commentaires de références croisées, chaînes, pointeurs (imports avec leur prototype), données typées, octets non définis |
 | **Graphe** | blocs de base disposés en couches, arêtes orthogonales qui contournent les blocs, branches vraie/fausse en vert/rouge, arêtes arrière sur le côté |
 | **Projet** | noms, commentaires (fin de ligne, répétables, avant, de fonction), fonctions créées/supprimées, types, prototypes, signets, points d'arrêt, patchs d'octets ; enregistrés dans `<binaire>.sxdb` (SQLite), seulement dès qu'on modifie quelque chose |
+| **Patch diffing** | deux versions d'un programme comparées : fonctions appariées par étapes (nom, octets, code sans les adresses, chaînes et imports, structure, graphe d'appels, ordre des adresses, code similaire), chaque paire identique ou modifiée avec sa similarité ; pour une fonction modifiée, ses blocs de base (identiques, modifiés, ajoutés, supprimés), ses instructions côte à côte et le diff de son C décompilé ; fonctions ajoutées et supprimées ; noms, commentaires et prototypes de l'ancienne version reportés sur la nouvelle ; un rapport HTML à partager |
 | **Débogueur** | programmes Windows 64 et 32 bits (WOW64) : lancement ou attache, points d'arrêt (int3, et matériels sur exécution, écriture ou accès), step into, step over, exécution jusqu'au curseur, registres (modifiables), pile, modules, threads, mémoire. Programmes Linux et autres processeurs via le protocole GDB Remote Serial Protocol : gdbserver (lancé dans WSL pour les programmes Linux x86), QEMU en mode utilisateur (tout processeur qu'il émule), ou tout serveur GDB (`hôte:port` : une autre machine, une carte, QEMU en mode système). Le listing suit le processus (ASLR et exécutables indépendants de la position pris en compte) |
 | **Scripts** | une API Python (`Program`), une console dans la fenêtre, `sextant script` en ligne de commande |
 
@@ -84,6 +85,7 @@ La fenêtre : `sextant-gui.exe programme.exe` (ou `python -m sextant gui program
 | `Alt+M` | signet |
 | `Alt+F7` | lancer un script Python |
 | `F9` | lancer le programme sous le débogueur / continuer |
+| *File > Compare with a newer / older version* | patch diffing : la fenêtre de comparaison (fonctions, instructions côte à côte, les deux graphes colorés, diff du C, rapport HTML, noms vers la nouvelle version) |
 | `F2` | point d'arrêt ici (menu Debugger : points d'arrêt matériels) |
 | `F7` / `F8` / `F4` | step into / step over / exécuter jusqu'au curseur |
 | `Ctrl+F2` | terminer le processus |
@@ -113,6 +115,9 @@ sextant sigapply sans-symboles.exe mabib.sxsig
 sextant types programme.exe --add structs.h
 sextant settype programme.exe 0x140020000 "struct config"
 sextant prototype programme.exe 0x140001000 "int parse_options(int argc, char **argv)"
+sextant diff ancien.dll nouveau.dll --html rapport.html
+sextant diff ancien.dll nouveau.dll -f parse_options
+sextant diff ancien.dll nouveau.dll --port --db-old ancien.dll.sxdb
 sextant debug programme.exe -b parse_options --hw w:0x140020000:4 --regs
 sextant debug programme.elf -b main                     (gdbserver dans WSL)
 sextant debug firmware.elf --qemu qemu-aarch64 -b main
@@ -133,6 +138,12 @@ p.add_local_types("struct config { int version; char name[32]; struct config *ne
 p.set_data_type(0x140020000, "struct config")
 p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
+
+from sextant import diff                              # patch diffing
+d = diff.compare(Program.open("v1.dll"), Program.open("v2.dll"))
+for m in d.changed():
+    print(f"{m.similarity:.0%}", m.old_name, m.new_name)
+print("\n".join(d.c_diff(d.changed()[0])))
 
 from sextant.debugger import Debugger                 # programmes Windows
 d = Debugger.launch("programme.exe")                  # s'arrête au point d'entrée
@@ -208,6 +219,8 @@ son nom, avec le commentaire *similar code, NN%*. Un programme lié à zlib 1.3.
   le décompilateur répond en C.
 - `sextant/program.py` assemble le tout avec la base du projet (`sextant/db.py`) ; l'analyse est refaite à chaque
   ouverture (quelques secondes) et seules vos modifications sont stockées.
+- `sextant/diff.py` compare deux versions d'un programme (appariement, diff des blocs, des instructions et du C,
+  report des noms, rapport HTML).
 - `sextant/debugger.py` est le débogueur Windows (API de débogage Win32), `sextant/remote.py` le client du
   protocole GDB.
 - `sextant/gui/` est la fenêtre ; `sextant/gui/layout.py` dispose les graphes.
@@ -231,7 +244,9 @@ projet, les images brutes, la ligne de commande et la disposition des graphes. U
 sans ; x86-64, i386, AArch64) les signatures ; un programme lié statiquement à zlib (avec et sans ses symboles) les
 signatures fournies ; un programme lié à zlib 1.3.1 avec des signatures de zlib 1.3.2 la reconnaissance du code
 similaire ; des programmes Visual C++ (x64 et x86, `/MT`, avec la map de l'éditeur de liens) les informations de
-type et les signatures Visual C++ ; des programmes Windows sans bibliothèque C (x64 et 32 bits) le débogueur ; des programmes
+type et les signatures Visual C++ ; deux versions d'un programme (un bogue corrigé, une constante changée, une fonction supprimée et une
+ajoutée ; Linux avec symboles, Windows sans) et deux versions de zlib le patch diffing ; des programmes Windows sans
+bibliothèque C (x64 et 32 bits) le débogueur ; des programmes
 Linux sans bibliothèque C (x86-64 et AArch64) le client GDB sous QEMU et gdbserver quand ils sont installés, et un
 serveur GDB écrit dans les tests le protocole partout.
 

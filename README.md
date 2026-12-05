@@ -27,6 +27,7 @@ and Qt (PySide6) for the window.
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers (imports with their prototype), typed data, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, types, prototypes, bookmarks, breakpoints, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
+| **Patch diffing** | two versions of a program compared: functions matched in stages (name, bytes, code without addresses, strings and imports, structure, call graph, address order, similar code), each pair identical or changed with a similarity; for a changed function, its basic blocks (same, changed, added, removed), its instructions side by side and its decompiled C diff; functions added and removed; the old version's names, comments and prototypes carried to the new one; an HTML report to share |
 | **Debugger** | Windows programs, 64-bit and 32-bit (WOW64): launch or attach, breakpoints (int3, and hardware on execution, write or access), step into, step over, run to cursor, registers (editable), stack, modules, threads, memory. Linux programs and other processors through the GDB Remote Serial Protocol: gdbserver (started inside WSL for Linux x86 programs), QEMU user mode (any processor it emulates), or any GDB server (`host:port`: a remote machine, a board, QEMU system mode). The listing follows the process (ASLR and position-independent executables handled) |
 | **Scripting** | a Python API (`Program`), a console in the window, `sextant script` from the command line |
 
@@ -82,6 +83,7 @@ The window: `sextant-gui.exe program.exe` (or `python -m sextant gui program.exe
 | `Alt+M` | bookmark |
 | `Alt+F7` | run a Python script |
 | `F9` | start the program under the debugger / continue |
+| *File > Compare with a newer / older version* | patch diffing: the comparison window (functions, instructions side by side, both graphs coloured, C diff, HTML report, names to the new version) |
 | `F2` | breakpoint here (Debugger menu: hardware breakpoints) |
 | `F7` / `F8` / `F4` | step into / step over / run to cursor |
 | `Ctrl+F2` | terminate the process |
@@ -111,6 +113,9 @@ sextant sigapply stripped.exe mylib.sxsig
 sextant types program.exe --add structs.h
 sextant settype program.exe 0x140020000 "struct config"
 sextant prototype program.exe 0x140001000 "int parse_options(int argc, char **argv)"
+sextant diff old.dll new.dll --html report.html
+sextant diff old.dll new.dll -f parse_options
+sextant diff old.dll new.dll --port --db-old old.dll.sxdb
 sextant debug program.exe -b parse_options --hw w:0x140020000:4 --regs
 sextant debug program.elf -b main                       (gdbserver in WSL)
 sextant debug firmware.elf --qemu qemu-aarch64 -b main
@@ -131,6 +136,12 @@ p.add_local_types("struct config { int version; char name[32]; struct config *ne
 p.set_data_type(0x140020000, "struct config")
 p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
+
+from sextant import diff                              # patch diffing
+d = diff.compare(Program.open("v1.dll"), Program.open("v2.dll"))
+for m in d.changed():
+    print(f"{m.similarity:.0%}", m.old_name, m.new_name)
+print("\n".join(d.c_diff(d.changed()[0])))
 
 from sextant.debugger import Debugger                 # Windows programs
 d = Debugger.launch("program.exe")                    # stops at the entry point
@@ -203,6 +214,8 @@ code is at least 80% the same as one signature's, and like no other one's, gets 
   decompiler answers with C.
 - `sextant/program.py` puts them together with the project database (`sextant/db.py`); the analysis itself is
   recomputed at each opening (it takes seconds) and only your changes are stored.
+- `sextant/diff.py` compares two versions of a program (matching, block, instruction and C diffs, porting names,
+  the HTML report).
 - `sextant/debugger.py` is the Windows debugger (Win32 debugging API), `sextant/remote.py` the GDB protocol client.
 - `sextant/gui/` is the window; `sextant/gui/layout.py` lays the graphs out.
 - `tools/fetch_libraries.py` downloads the libraries of the signature pack, `tools/make_bundled_sigs.py` makes it.
@@ -222,8 +235,9 @@ raw images, the command line and the graph layout. A program with a linked list 
 a small library linked into two programs (one with symbols, one stripped; x86-64, i386, AArch64) the signatures; a
 program linking zlib statically (with and without its symbols) the shipped signatures; a program linking zlib
 1.3.1 with signatures of zlib 1.3.2 the recognition of similar code; Visual C++ programs (x64 and x86, `/MT`, with
-the linker's map) the run-time type information and the Visual C++ signatures; Windows programs without C
-library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
+the linker's map) the run-time type information and the Visual C++ signatures; two versions of a program (a fixed bug,
+a changed constant, a function removed and one added; Linux with symbols, Windows without) and two releases of
+zlib the patch diffing; Windows programs without C library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
 QEMU and gdbserver when they are installed, and a GDB server written in the tests the protocol everywhere.
 
 ## Licences

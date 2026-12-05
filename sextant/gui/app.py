@@ -169,6 +169,8 @@ class MainWindow(QMainWindow):
         self._act(f, "Open &raw binary...", self.open_raw_dialog)
         self._act(f, "&Run script...", self.run_script, "Alt+F7")
         self._act(f, "&Export listing...", self.export_listing)
+        self._act(f, "Compare with a &newer version...", lambda: self.compare(True))
+        self._act(f, "Compare with an &older version...", lambda: self.compare(False))
         self._act(f, "Apply Sextant's si&gnatures", self.apply_bundled_signatures)
         self._act(f, "Apply &signatures...", self.apply_signatures)
         self._act(f, "&Download library signatures", self.download_signatures)
@@ -609,6 +611,17 @@ class MainWindow(QMainWindow):
                 self.console.log(f"  {a:#x}  {name}")
         if paths:
             self.refresh()
+
+    def compare(self, other_is_newer: bool):
+        """patch diffing: this program and another version of it"""
+        if not self.program:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "The " + ("newer" if other_is_newer else "older") + " version")
+        if not path:
+            return
+        from .diff_view import DiffWindow
+        self._diff_window = DiffWindow(self, path, other_is_newer)
+        self._diff_window.show()
 
     def apply_bundled_signatures(self):
         """the signatures shipped with Sextant for this binary's processor and platform"""

@@ -44,6 +44,9 @@ puts `sextant-gui.exe` (the window) and `sextant.exe` (the command line) in the 
 sextant-0.5.0-setup.exe /S /CurrentUser /D=C:\Tools\Sextant      (silent install)
 ```
 
+**Without installing**: download `sextant-<version>-portable.zip` and extract it anywhere: the same programs as the
+installer, in a `Sextant` folder ([Fathom](https://github.com/EGKrb/Fathom) ships it for its `sextant.*` commands).
+
 **With Python**: download `sextant-<version>-win64.zip`, extract it, then with Python 3.10 or later:
 
 ```
@@ -103,6 +106,8 @@ The command line (`sextant.exe`, or `python -m sextant`):
 ```
 sextant info program.exe
 sextant functions program.exe
+sextant functions program.exe --json
+sextant gui program.exe --goto parse_options
 sextant disasm program.exe main
 sextant decompile program.exe 0x140001000
 sextant decompile program.exe 0x140001000 --no-inline

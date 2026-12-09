@@ -90,3 +90,13 @@ def test_patch(sample):
     p = Program.open(path)
     assert p.read(a, 1) == b"\xc3"
     p.close()
+
+
+def test_functions_json(sample, capsys):
+    import json
+    from sextant.cli import main
+    assert main(["functions", sample("zlibtest-x64-symbols.exe"), "--json"]) in (0, None)
+    data = json.loads(capsys.readouterr().out)
+    assert data["base"] == 0x140000000
+    by_name = {f["name"]: f for f in data["functions"]}
+    assert by_name["deflateEnd"]["named"] and by_name["deflateEnd"]["size"] > 0

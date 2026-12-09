@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import runpy
 import sys
 
@@ -60,7 +61,10 @@ def main(argv=None):
         return p
 
     command("info", help="format, processor, segments, counts")
-    command("functions", help="the functions: address, size, name")
+    command("functions", (["--json"], {"action": "store_true",
+                                       "help": "as JSON: address, size, name, named (not sub_...), prototype, "
+                                               "comment, and the image base"}),
+            help="the functions: address, size, name")
     command("segments", help="the segments and their rights")
     command("strings", help="the strings found")
     command("imports", help="the imported functions and their slots")
@@ -135,7 +139,8 @@ def main(argv=None):
                  "printing each stop")
     command("script", (["script"], {}), (["args"], {"nargs": argparse.REMAINDER}),
             help="run a Python script with `program` (the opened binary)")
-    command("gui", help="open the window")
+    command("gui", (["--goto"], {"metavar": "WHERE", "help": "an address or a name to show (its C too)"}),
+            help="open the window")
     args = ap.parse_args(argv)
 
     if args.languages:
@@ -183,7 +188,8 @@ def main(argv=None):
         return 0
     if args.command == "gui":
         from .gui.app import run
-        return run(args.file, db=args.db, language=args.language, base=int(args.base, 16) if args.base else None)
+        return run(args.file, db=args.db, language=args.language, base=int(args.base, 16) if args.base else None,
+                   goto=args.goto)
 
     p = _open(args)
     try:
@@ -195,8 +201,20 @@ def main(argv=None):
             print(f"segments  {len(b.segments)}   functions {len(p.analysis.functions)}   instructions {len(p.analysis.insns)}"
                   f"   strings {len(p.analysis.strings)}   imports {len(b.imports)}   exports {len(b.exports)}")
         elif c == "functions":
-            for f in p.functions():
-                print(f"{f.start:#x}  {f.end - f.start:6x}  {p.name_of(f.start)}" + (f"  -> {f.thunk_of}" if f.thunk_of else ""))
+            if args.json:
+                import json
+                rows = []
+                for f in p.functions():
+                    name = p.name_of(f.start) or f.name
+                    proto = p.prototype(f.start)
+                    rows.append({"address": f.start, "size": f.end - f.start, "name": name,
+                                 "named": not re.match(r"(sub|FUN|thunk)_[0-9a-fA-F]+$", name),
+                                 "prototype": proto.c(name) if proto is not None else None,
+                                 "comment": p.comment(f.start, "func")})
+                print(json.dumps({"base": b.base, "functions": rows}, indent=1))
+            else:
+                for f in p.functions():
+                    print(f"{f.start:#x}  {f.end - f.start:6x}  {p.name_of(f.start)}" + (f"  -> {f.thunk_of}" if f.thunk_of else ""))
         elif c == "segments":
             for s in b.segments:
                 r = ("R" if s.read else "-") + ("W" if s.write else "-") + ("X" if s.execute else "-")

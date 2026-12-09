@@ -12,6 +12,11 @@ if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
 Copy-Item LICENSE, README.md, README.fr.md dist\pyinstaller\Sextant\
 New-Item -ItemType Directory -Force dist\pyinstaller\Sextant\third_party\ghidra | Out-Null
 Copy-Item third_party\ghidra\LICENSE, third_party\ghidra\NOTICE dist\pyinstaller\Sextant\third_party\ghidra\
+# the same programs without installing: a zip whose root folder is Sextant\ (Fathom ships it)
+$portable = "$root\dist\sextant-$version-portable.zip"
+Remove-Item $portable -ErrorAction SilentlyContinue
+& "$env:SystemRoot\System32\tar.exe" -a -c -f $portable -C dist\pyinstaller Sextant
+if ($LASTEXITCODE -ne 0) { throw 'the portable archive failed' }
 if (-not $Makensis) {
     $Makensis = @("$env:USERPROFILE\scoop\apps\nsis\current\makensis.exe", "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
                   "$env:ProgramFiles\NSIS\makensis.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1

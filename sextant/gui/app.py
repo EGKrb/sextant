@@ -255,7 +255,8 @@ class MainWindow(QMainWindow):
         if ok:
             self.open(path, language=language, base=int(base, 16))
 
-    def open(self, path, db=None, language=None, base=None):
+    def open(self, path, db=None, language=None, base=None, goto=None):
+        self._goto = goto                       # where to go once it is open (an address or a name)
         self.console.log(f"loading {path}")
         dlg = QProgressDialog("Analyzing...", None, 0, 0, self)
         dlg.setWindowModality(Qt.WindowModal)
@@ -309,6 +310,20 @@ class MainWindow(QMainWindow):
         self.history, self.future = [], []
         self.jump(b.entries[0][0] if b.entries else b.segments[0].start, record=False)
         self.set_debug_marks(None)
+        goto, self._goto = getattr(self, "_goto", None), None
+        if goto:
+            a = p.address_of(goto)
+            if a is None:
+                try:
+                    a = int(goto, 16)
+                except ValueError:
+                    a = None
+            if a is not None and b.is_mapped(a):
+                self.jump(a)
+                if p.function_at(a):
+                    self.pseudocode()
+            else:
+                self.console.log(f"{goto}: no such address or name")
 
     def _size_docks(self):
         self.resizeDocks([self.d_functions], [max(300, self.width() // 5)], Qt.Horizontal)
@@ -797,12 +812,12 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
-def run(path=None, db=None, language=None, base=None) -> int:
+def run(path=None, db=None, language=None, base=None, goto=None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Sextant")
     app.setStyle("Fusion")
     w = MainWindow()
     w.show()
     if path:
-        w.open(path, db, language, base)
+        w.open(path, db, language, base, goto)
     return app.exec()

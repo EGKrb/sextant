@@ -46,6 +46,10 @@ fenêtre) et `sextant.exe` (la ligne de commande).
 sextant-0.5.0-setup.exe /S /CurrentUser /D=C:\Outils\Sextant      (installation silencieuse)
 ```
 
+**Sans installer** : téléchargez `sextant-<version>-portable.zip` et extrayez-le où vous voulez : les mêmes
+programmes que l'installeur, dans un dossier `Sextant` ([Fathom](https://github.com/EGKrb/Fathom) l'embarque pour ses
+commandes `sextant.*`).
+
 **Avec Python** : téléchargez `sextant-<version>-win64.zip`, extrayez-le, puis avec Python 3.10 ou plus récent :
 
 ```
@@ -105,6 +109,8 @@ La ligne de commande (`sextant.exe`, ou `python -m sextant`) :
 ```
 sextant info programme.exe
 sextant functions programme.exe
+sextant functions programme.exe --json
+sextant gui programme.exe --goto parse_options
 sextant disasm programme.exe main
 sextant decompile programme.exe 0x140001000
 sextant decompile programme.exe 0x140001000 --no-inline

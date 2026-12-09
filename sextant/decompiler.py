@@ -57,6 +57,7 @@ class Decompiler:
         self.lock = threading.Lock()
         self.loaded = False
         self.extern: dict[int, str] = {}     # stand-in address -> import name
+        self.inline_calls = True              # a call's result used once, right after: inside that expression
 
     # ------------------------------------------------------------------------------------- server ---
     def _start(self):
@@ -86,6 +87,7 @@ class Decompiler:
         p = self.program
         b = p.binary
         self._command(f"load {b.language}:{b.compiler}")
+        self._command(f"option inlinecalls {int(self.inline_calls)}")
         for s in b.segments:
             self._command(f"map {s.start:x} {s.size:x} {0 if s.write else 1} {s.offset:x} {s.filesize:x} {b.path}")
         # the user's patches over the file's bytes

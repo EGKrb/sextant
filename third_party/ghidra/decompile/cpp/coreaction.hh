@@ -440,6 +440,8 @@ class ActionMarkExplicit : public Action {
   static void processMultiplier(Varnode *vn,int4 max);	///< For a given multi-descendant Varnode, decide if it should be explicit
   static void checkNewToConstructor(Funcdata &data,Varnode *vn);	///< Set special properties on output of CPUI_NEW
 public:
+  static bool inlineCallResults;	///< Sextant: print a call's result used once, soon after, in the expression using it
+  static bool callResultInlinable(Varnode *vn);	///< Sextant: may a call's result be printed where it is used
   ActionMarkExplicit(const string &g) : Action(rule_onceperfunc,"markexplicit",g) {}	///< Constructor
   virtual Action *clone(const ActionGroupList &grouplist) const {
     if (!grouplist.contains(getGroup())) return (Action *)0;

@@ -15,6 +15,7 @@
  */
 #include "merge.hh"
 #include "funcdata.hh"
+#include "coreaction.hh"
 
 namespace ghidra {
 
@@ -374,6 +375,9 @@ void Merge::mergeByDatatype(VarnodeLocSet::const_iterator startiter,VarnodeLocSe
     high = (*iter)->getHigh();
     if (high->isMark()) continue;	// dedup
     if (!mergeTestBasic(vn)) continue;
+    // Sextant: a call's result printed inside the expression using it is not merged with other variables
+    if (ActionMarkExplicit::inlineCallResults && high->numInstances() == 1 && vn->isWritten() &&
+	vn->getDef()->isCall() && ActionMarkExplicit::callResultInlinable(vn)) continue;
     high->setMark();
     highlist.push_back(high);
   }

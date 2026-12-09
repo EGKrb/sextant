@@ -47,3 +47,8 @@ under the GPL directory that has the GPL license files.
 Consistent with the inbound=outbound model, contributions to any module must be
 made available, by the contributor, under the applicable license(s). Please read
 the Legal section of the CONTRIBUTING.md guide.
+
+Modified by Sextant: decompile/cpp/coreaction.hh, coreaction.cc (ActionMarkExplicit: the option to print a call's
+result used once, soon after, inside the expression using it; ActionMarkImplied::checkImpliedCover: a call's target,
+which has no HighVariable, is skipped, and such a result may cross the calls that rule allowed), and merge.cc
+(Merge::mergeByDatatype: such a result is not merged with other variables of its type).

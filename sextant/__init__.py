@@ -1,4 +1,4 @@
 """Sextant: a disassembler and decompiler (SLEIGH processors, Ghidra's decompiler)."""
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 from .program import Program  # noqa: E402,F401

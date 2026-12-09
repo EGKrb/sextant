@@ -4,6 +4,7 @@
     python -m sextant functions <file>
     python -m sextant disasm    <file> [where]            the listing of a function (or of the whole image)
     python -m sextant decompile <file> <where> [--raw]    the function's C (or Ghidra's p-code)
+    python -m sextant refine    <file> <where>... | --all  structures and arrays from pointer parameters
     python -m sextant strings | imports | exports | segments <file>
     python -m sextant xrefs     <file> <where>
     python -m sextant rename    <file> <where> <name>
@@ -66,7 +67,18 @@ def main(argv=None):
     command("exports", help="the exported names")
     command("disasm", (["where"], {"nargs": "?"}), help="the listing of a function or address (all without one)")
     command("decompile", (["where"], {}), (["--raw"], {"action": "store_true"}),
+            (["--no-inline"], {"action": "store_true",
+                               "help": "a variable for every call's result (as Ghidra prints them)"}),
             help="the C of a function (--raw: the p-code)")
+    command("refine", (["where"], {"nargs": "*", "help": "the functions (all of them with --all)"}),
+            (["--all"], {"action": "store_true", "help": "every function of the program"}),
+            (["--param"], {"type": int, "metavar": "N", "help": "only this parameter (1 = the first)"}),
+            (["--no-propagate"], {"action": "store_true",
+                                  "help": "only these functions, not those the pointers go through"}),
+            (["--dry-run"], {"action": "store_true", "help": "show the types and prototypes, change nothing"}),
+            (["--show"], {"action": "store_true", "help": "print the functions' C afterwards"}),
+            help="recover structures and arrays from how pointer parameters are used, give them to every "
+                 "function the pointers go through (saved in the project)")
     command("xrefs", (["where"], {}), help="the references to an address")
     command("rename", (["where"], {}), (["name"], {}), help="name an address (saved in the project)")
     command("comment", (["where"], {}), (["text"], {}), help="comment an address (saved in the project)")
@@ -208,7 +220,34 @@ def main(argv=None):
             for r in rows:
                 print(L.text(r))
         elif c == "decompile":
+            if args.no_inline:
+                p.decompiler.inline_calls = False
             print(p.decompile(parse_where(p, args.where), "raw" if args.raw else ""))
+        elif c == "refine":
+            from . import refine
+            if args.all:
+                where = sorted(p.analysis.functions)
+            elif args.where:
+                where = []
+                for w in args.where:
+                    f = p.function_at(parse_where(p, w))
+                    if f is None:
+                        raise SystemExit(f"{w}: not in a function")
+                    where.append(f.start)
+            else:
+                raise SystemExit("refine: name functions, or --all")
+            rec = refine.recover(p, where, param=args.param - 1 if args.param else None,
+                                 propagate=not args.no_propagate, apply=not args.dry_run)
+            if rec.types:
+                print(rec.types)
+                print()
+            for a, decl in sorted(rec.prototypes.items()):
+                print(f"{a:#x}  {decl}")
+            print(f"{len(rec.structures)} structure(s), {len(rec.prototypes)} prototype(s)"
+                  + (" (dry run: nothing changed)" if args.dry_run else ""))
+            if args.show and not args.dry_run:
+                for a in where:
+                    print(p.decompile(a))
         elif c == "xrefs":
             a = parse_where(p, args.where)
             for frm, kind in p.xrefs_to(a):

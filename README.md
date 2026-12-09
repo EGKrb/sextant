@@ -24,6 +24,7 @@ and Qt (PySide6) for the window.
 | **Signatures** | 332,000 signatures of common libraries, several versions of each, for the usual toolchains (MinGW-w64 with Clang or GCC, Windows x64 and x86; glibc-based Linux x86-64 and ARM64; see below); the Visual C++ runtime's made on your machine from your Visual Studio, the first time a Visual C++ program needs them; functions of other versions recognized by their similar code; `.sxsig` files made from static libraries (`.a`, `.lib`, `.o`, `.obj`, whose relocations show what the link changes) or from binaries that have names; functions found in stripped binaries, including those the analysis had not found |
 | **C++ run-time type information** | Visual C++ classes: type descriptors, object locators and virtual function tables named (`??_7bad_alloc@std@@6B@`), which also tells look-alike functions apart |
 | **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings, the types and prototypes; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
+| **Pseudocode refinement** | fewer temporaries: a call's result used once is printed inside the expression that uses it, nested calls in the order they run (`iVar1 = mix(walk(table),count_flagged(table,3));` where Ghidra declares three variables); structures and arrays recovered from how pointer parameters are used (fields by offset and size, floating-point values, arrays inside a structure, arrays of structures, a structure linking to itself as in a list) and given to every function the pointer goes through, callers and callees alike, so that the C reads `param_1->field_20[param_2 & 3]`, `param_1 = param_1->field_18`, `param_1[i].field_4`, `values[i]`; a structure you give a parameter (`Y`) goes the same way |
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers (imports with their prototype), typed data, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, types, prototypes, bookmarks, breakpoints, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
@@ -77,7 +78,9 @@ The window: `sextant-gui.exe program.exe` (or `python -m sextant gui program.exe
 | `;` / `:` | comment / repeatable comment |
 | `X` | cross-references to the item |
 | `P` / `Del` | create / delete a function |
-| `Y` | type of the data here, or prototype of the function here |
+| `Y` | type of the data here, or prototype of the function here (a structure given to a parameter goes to the functions the pointer goes through) |
+| `Ctrl+Shift+S` | recover the structures and arrays of the function's pointer parameters |
+| *View > Inline call results* | a call's result inside the expression using it (on), or a variable for each (Ghidra's way) |
 | `U` | remove the type of the data here |
 | `Alt+T` / `Alt+B` | search text / bytes |
 | `Alt+M` | bookmark |
@@ -102,6 +105,9 @@ sextant info program.exe
 sextant functions program.exe
 sextant disasm program.exe main
 sextant decompile program.exe 0x140001000
+sextant decompile program.exe 0x140001000 --no-inline
+sextant refine program.exe parse_options --show
+sextant refine program.exe --all
 sextant xrefs program.exe CreateFileW
 sextant rename program.exe 0x140001000 parse_options
 sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
@@ -136,6 +142,10 @@ p.add_local_types("struct config { int version; char name[32]; struct config *ne
 p.set_data_type(0x140020000, "struct config")
 p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
+
+from sextant import refine                            # structures and arrays from pointer parameters
+rec = refine.recover(p, 0x140001000)                  # this function and those the pointers go through
+print(rec.types, rec.prototypes)
 
 from sextant import diff                              # patch diffing
 d = diff.compare(Program.open("v1.dll"), Program.open("v2.dll"))
@@ -212,6 +222,12 @@ code is at least 80% the same as one signature's, and like no other one's, gets 
 - `sextant/decompiler.py` drives `sextant-decomp` (`native/decomp_server.cpp`): the image, the import stand-ins, the
   names, the types and prototypes, the read-only ranges and the processor context are sent over a pipe and the
   decompiler answers with C.
+- `sextant/refine.py` recovers structures and arrays: the decompiler reports each load and store made through a
+  parameter (offset, size, indexed or not, walked like a list) and each parameter handed to another function
+  (`decompile <address> accesses`); the parameters holding the same pointer, across calls, make one structure,
+  added to the local types and to the functions' prototypes. Callees without a prototype get a stand-in one, from
+  their own decompilation, so that a pointer passed on unchanged is seen. Results of calls are inlined by a change
+  to Ghidra's `ActionMarkExplicit` (see `third_party/ghidra/NOTICE`).
 - `sextant/program.py` puts them together with the project database (`sextant/db.py`); the analysis itself is
   recomputed at each opening (it takes seconds) and only your changes are stored.
 - `sextant/diff.py` compares two versions of a program (matching, block, instruction and C diffs, porting names,
@@ -237,7 +253,8 @@ program linking zlib statically (with and without its symbols) the shipped signa
 1.3.1 with signatures of zlib 1.3.2 the recognition of similar code; Visual C++ programs (x64 and x86, `/MT`, with
 the linker's map) the run-time type information and the Visual C++ signatures; two versions of a program (a fixed bug,
 a changed constant, a function removed and one added; Linux with symbols, Windows without) and two releases of
-zlib the patch diffing; Windows programs without C library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
+zlib the patch diffing; a program whose structure is reached only through pointers (fields, an array inside, a
+list, an array of them, calls whose results are used once) the pseudocode refinement; Windows programs without C library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
 QEMU and gdbserver when they are installed, and a GDB server written in the tests the protocol everywhere.
 
 ## Licences

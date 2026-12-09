@@ -25,6 +25,7 @@ petit serveur), [LIEF](https://lief.re) pour les formats de fichiers et Qt (PySi
 | **Signatures** | 332 000 signatures de bibliothèques courantes, en plusieurs versions chacune, pour les chaînes de compilation usuelles (MinGW-w64 avec Clang ou GCC, Windows x64 et x86 ; Linux x86-64 et ARM64 à base de glibc ; voir plus bas) ; celles du runtime Visual C++ produites sur votre machine à partir de votre Visual Studio, la première fois qu'un programme Visual C++ en a besoin ; fonctions d'autres versions reconnues à leur code similaire ; fichiers `.sxsig` produits à partir de bibliothèques statiques (`.a`, `.lib`, `.o`, `.obj`, dont les relocations indiquent ce que l'édition de liens change) ou de binaires qui ont des noms ; fonctions trouvées dans des binaires sans symboles, y compris celles que l'analyse n'avait pas trouvées |
 | **Informations de type C++** | classes Visual C++ : descripteurs de type, localisateurs d'objets et tables de fonctions virtuelles nommés (`??_7bad_alloc@std@@6B@`), ce qui permet aussi de départager des fonctions qui se ressemblent |
 | **Décompilateur** | celui de Ghidra, avec les noms des fonctions, imports, variables globales et chaînes, les types et prototypes ; constantes lues dans la mémoire en lecture seule et RELRO/GOT ; `t9` (MIPS) et `r12` (PowerPC64) connus à l'entrée |
+| **Raffinement du pseudocode** | moins de variables temporaires : le résultat d'un appel utilisé une fois s'écrit dans l'expression qui l'utilise, appels imbriqués dans l'ordre où ils s'exécutent (`iVar1 = mix(walk(table),count_flagged(table,3));` là où Ghidra déclare trois variables) ; structures et tableaux reconstruits d'après l'usage des paramètres pointeurs (champs par position et taille, valeurs flottantes, tableaux dans une structure, tableaux de structures, structure qui pointe sur elle-même comme une liste) et donnés à toutes les fonctions par lesquelles passe le pointeur, appelants comme appelées, pour lire `param_1->field_20[param_2 & 3]`, `param_1 = param_1->field_18`, `param_1[i].field_4`, `values[i]` ; une structure que vous donnez à un paramètre (`Y`) se propage de la même façon |
 | **Listing** | segments, en-têtes de fonctions, étiquettes, instructions avec les noms dans leurs opérandes, commentaires de références croisées, chaînes, pointeurs (imports avec leur prototype), données typées, octets non définis |
 | **Graphe** | blocs de base disposés en couches, arêtes orthogonales qui contournent les blocs, branches vraie/fausse en vert/rouge, arêtes arrière sur le côté |
 | **Projet** | noms, commentaires (fin de ligne, répétables, avant, de fonction), fonctions créées/supprimées, types, prototypes, signets, points d'arrêt, patchs d'octets ; enregistrés dans `<binaire>.sxdb` (SQLite), seulement dès qu'on modifie quelque chose |
@@ -79,7 +80,9 @@ La fenêtre : `sextant-gui.exe programme.exe` (ou `python -m sextant gui program
 | `;` / `:` | commentaire / commentaire répétable |
 | `X` | références croisées vers l'élément |
 | `P` / `Suppr` | créer / supprimer une fonction |
-| `Y` | type de la donnée ici, ou prototype de la fonction ici |
+| `Y` | type de la donnée ici, ou prototype de la fonction ici (une structure donnée à un paramètre va aux fonctions par lesquelles passe le pointeur) |
+| `Ctrl+Shift+S` | reconstruire les structures et tableaux des paramètres pointeurs de la fonction |
+| *View > Inline call results* | le résultat d'un appel dans l'expression qui l'utilise (coché), ou une variable pour chacun (comme Ghidra) |
 | `U` | retirer le type de la donnée ici |
 | `Alt+T` / `Alt+B` | chercher du texte / des octets |
 | `Alt+M` | signet |
@@ -104,6 +107,9 @@ sextant info programme.exe
 sextant functions programme.exe
 sextant disasm programme.exe main
 sextant decompile programme.exe 0x140001000
+sextant decompile programme.exe 0x140001000 --no-inline
+sextant refine programme.exe parse_options --show
+sextant refine programme.exe --all
 sextant xrefs programme.exe CreateFileW
 sextant rename programme.exe 0x140001000 parse_options
 sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
@@ -138,6 +144,10 @@ p.add_local_types("struct config { int version; char name[32]; struct config *ne
 p.set_data_type(0x140020000, "struct config")
 p.set_prototype(0x140001000, "int parse_options(int argc, char **argv)")
 print(p.decompile(0x140001000))
+
+from sextant import refine                            # structures et tableaux des paramètres pointeurs
+rec = refine.recover(p, 0x140001000)                  # cette fonction et celles où passent les pointeurs
+print(rec.types, rec.prototypes)
 
 from sextant import diff                              # patch diffing
 d = diff.compare(Program.open("v1.dll"), Program.open("v2.dll"))
@@ -217,6 +227,13 @@ son nom, avec le commentaire *similar code, NN%*. Un programme lié à zlib 1.3.
 - `sextant/decompiler.py` pilote `sextant-decomp` (`native/decomp_server.cpp`) : l'image, les substituts d'imports,
   les noms, les types et prototypes, les zones en lecture seule et le contexte du processeur passent par un tube et
   le décompilateur répond en C.
+- `sextant/refine.py` reconstruit structures et tableaux : le décompilateur rapporte chaque lecture et écriture
+  faite à travers un paramètre (position, taille, indexée ou non, parcourue comme une liste) et chaque paramètre
+  transmis à une autre fonction (`decompile <adresse> accesses`) ; les paramètres qui reçoivent le même pointeur,
+  d'appel en appel, forment une structure, ajoutée aux types locaux et aux prototypes des fonctions. Les appelées
+  sans prototype en reçoivent un provisoire, tiré de leur propre décompilation, pour qu'un pointeur transmis tel
+  quel soit vu. L'écriture des résultats d'appels dans les expressions vient d'une modification de
+  `ActionMarkExplicit` dans Ghidra (voir `third_party/ghidra/NOTICE`).
 - `sextant/program.py` assemble le tout avec la base du projet (`sextant/db.py`) ; l'analyse est refaite à chaque
   ouverture (quelques secondes) et seules vos modifications sont stockées.
 - `sextant/diff.py` compare deux versions d'un programme (appariement, diff des blocs, des instructions et du C,
@@ -245,7 +262,9 @@ sans ; x86-64, i386, AArch64) les signatures ; un programme lié statiquement à
 signatures fournies ; un programme lié à zlib 1.3.1 avec des signatures de zlib 1.3.2 la reconnaissance du code
 similaire ; des programmes Visual C++ (x64 et x86, `/MT`, avec la map de l'éditeur de liens) les informations de
 type et les signatures Visual C++ ; deux versions d'un programme (un bogue corrigé, une constante changée, une fonction supprimée et une
-ajoutée ; Linux avec symboles, Windows sans) et deux versions de zlib le patch diffing ; des programmes Windows sans
+ajoutée ; Linux avec symboles, Windows sans) et deux versions de zlib le patch diffing ; un programme dont la structure n'est atteinte que par des pointeurs
+(champs, tableau intérieur, liste, tableau de structures, appels dont le résultat sert une fois) le raffinement du
+pseudocode ; des programmes Windows sans
 bibliothèque C (x64 et 32 bits) le débogueur ; des programmes
 Linux sans bibliothèque C (x86-64 et AArch64) le client GDB sous QEMU et gdbserver quand ils sont installés, et un
 serveur GDB écrit dans les tests le protocole partout.

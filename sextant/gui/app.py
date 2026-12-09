@@ -2,7 +2,8 @@
 
 Keys (as in IDA-style tools): G go to, N rename, ; comment, : repeatable comment, X cross-references, P create a
 function, Del delete the function, Space listing / graph, F5 pseudocode, Esc back, Ctrl+Enter forward, Alt+T text
-search, Alt+B byte search.
+search, Alt+B byte search, Y type / prototype (a structure given to a parameter goes to the functions the pointer
+goes through), Ctrl+Shift+S recover the structures and arrays of the function's pointer parameters.
 """
 from __future__ import annotations
 
@@ -185,6 +186,7 @@ class MainWindow(QMainWindow):
         self._act(e, "&Create function", self.create_function, "P")
         self._act(e, "&Delete function", self.delete_function, "Del")
         self._act(e, "Set &type / prototype", self.set_type, "Y")
+        self._act(e, "Recover &structures", self.recover_structures, "Ctrl+Shift+S")
         self._act(e, "Undefine data type", self.undefine, "U")
         self._act(e, "&Patch bytes...", self.patch_bytes)
         self._act(e, "&Bookmark", self.bookmark, "Alt+M")
@@ -200,6 +202,9 @@ class MainWindow(QMainWindow):
         v = m.addMenu("&View")
         self._act(v, "Listing / &graph", self.toggle_graph, "Space")
         self._act(v, "&Pseudocode", self.pseudocode, "F5")
+        self.a_inline = self._act(v, "&Inline call results", self.toggle_inline)
+        self.a_inline.setCheckable(True)
+        self.a_inline.setChecked(True)
         self._act(v, "&Hex", lambda: self.tabs and self.tabs.setCurrentIndex(2))
         for d in (self.d_functions, self.d_output, self.d_strings, self.d_imports, self.d_exports, self.d_segments,
                   self.d_types):
@@ -298,6 +303,7 @@ class MainWindow(QMainWindow):
         self.listing.addressChanged.connect(self._moved)
         self.fill_tables()
         self.local_types.set_program(p)
+        p.decompiler.inline_calls = self.a_inline.isChecked()
         self.console.log(f"{b.format} {b.language} ({b.compiler}), {len(p.analysis.functions)} functions, "
                          f"{len(p.analysis.insns)} instructions, {len(p.analysis.strings)} strings")
         self.history, self.future = [], []
@@ -464,6 +470,8 @@ class MainWindow(QMainWindow):
             except typesys.CParseError as e:
                 QMessageBox.warning(self, "Prototype", str(e))
                 return
+            if decl:
+                self._propagate(f.start)
         else:
             item = p.data_item(self.current)
             address = item[0] if item else self.current
@@ -479,6 +487,59 @@ class MainWindow(QMainWindow):
         self.refresh()
         if self.tabs.currentWidget() is self.pseudo:
             self.pseudocode()
+
+    def _propagate(self, address: int):
+        """the structure types the user gave a function's parameters go to the functions the pointers go
+        through"""
+        from .. import refine
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            rec = refine.recover(self.program, address, create=False)
+        except Exception as e:
+            self.console.log(f"type propagation failed: {e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        for a, decl in sorted(rec.prototypes.items()):
+            if a != address:
+                self.console.log(f"{a:X}: {decl}")
+
+    def recover_structures(self):
+        """structures and arrays from how the function's pointer parameters are used, for every function
+        the pointers go through"""
+        from .. import refine
+        p = self.program
+        if not p or self.current is None:
+            return
+        f = p.function_at(self.current)
+        if f is None:
+            self.console.log(f"{self.current:x}: not in a function")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            rec = refine.recover(p, f.start)
+        except Exception as e:
+            QMessageBox.warning(self, "Recover structures", str(e))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not rec.structures and not rec.prototypes:
+            self.console.log(f"{p.name_of(f.start)}: no structure or array found in its parameters")
+            return
+        for name in rec.structures:
+            self.console.log(f"new type {name}")
+        for a, decl in sorted(rec.prototypes.items()):
+            self.console.log(f"{a:X}: {decl}")
+        self.local_types.load()
+        self.refresh()
+        self.pseudocode()
+
+    def toggle_inline(self, on: bool):
+        if self.program:
+            self.program.decompiler.inline_calls = on
+            self.program.decompiler.invalidate()
+            if self.tabs.currentWidget() is self.pseudo:
+                self.pseudocode()
 
     def undefine(self):
         p = self.program

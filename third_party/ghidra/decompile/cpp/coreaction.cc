@@ -3166,11 +3166,51 @@ int4 ActionNameVars::apply(Funcdata &data)
   return 0;
 }
 
+bool ActionMarkExplicit::inlineCallResults = false;
+
+/// Sextant: a call's result may be printed inside the expression that uses it when it is used once, by an
+/// operation of the same basic block, and nothing between the call and that operation has an effect the
+/// call could change or see (a store, a branch, a write to a global or an address-tied variable). A call or a
+/// load in between is allowed only when its own result goes straight into that operation at a later operand,
+/// as in f(g(), h()): it is then printed after the call, in the order it runs.
+/// \param vn is the output of the call
+/// \return \b true when the result need not be a variable of its own
+bool ActionMarkExplicit::callResultInlinable(Varnode *vn)
+
+{
+  PcodeOp *def = vn->getDef();
+  PcodeOp *use = vn->loneDescend();
+  if (use == (PcodeOp *)0 || use->isMarker() || use->getParent() != def->getParent())
+    return false;
+  if (vn->isAddrTied() || vn->isPersist() || vn->isMapped())
+    return false;
+  int4 slot = use->getSlot(vn);
+  list<PcodeOp *>::iterator iter = def->getBasicIter();
+  for(++iter;iter!=def->getParent()->endOp();++iter) {
+    PcodeOp *op = *iter;
+    if (op == use) return true;
+    if (op->isMarker()) continue;
+    if (op->code() == CPUI_STORE || op->isBranch())
+      return false;
+    Varnode *out = op->getOut();
+    if (out != (Varnode *)0 && (out->isAddrTied() || out->isPersist()))
+      return false;
+    if (op->isCall() || op->code() == CPUI_LOAD) {
+      if (out == (Varnode *)0 || out->loneDescend() != use || use->getSlot(out) <= slot)
+	return false;
+      if (op->isCall() && !callResultInlinable(out))
+	return false;
+    }
+  }
+  return false;
+}
+
 /// If the given Varnode is defined by CPUI_NEW, return -2 indicating it should be explicit
 /// and that it needs special printing.
 /// \param vn is the given Varnode
 /// \param maxref is the maximum number of references to consider before forcing explicitness
 /// \return -1 or -2 if given Varnode should be marked explicit, the number of descendants otherwise
+
 int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
 
 {
@@ -3182,7 +3222,8 @@ int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
   if (def->isCall()) {
     if ((def->code() == CPUI_NEW)&&(def->numInput() == 1))
       return -2;		// Explicit, but may need special printing
-    return -1;
+    if (!inlineCallResults || !callResultInlinable(vn))
+      return -1;
   }
   HighVariable *high = vn->getHigh();
   if ((high!=(HighVariable *)0)&&(high->numInstances()>1)) return -1; // Must not be merged at all
@@ -3570,7 +3611,9 @@ bool ActionMarkImplied::checkImpliedCover(Funcdata &data,Varnode *vn)
       }
     }
   }
-  if (op->isCall() || (op->code() == CPUI_LOAD)) { // loads crossing calls
+  // Sextant: a call's result already checked by ActionMarkExplicit::callResultInlinable crosses no call that matters
+  bool checked = op->isCall() && ActionMarkExplicit::inlineCallResults && ActionMarkExplicit::callResultInlinable(vn);
+  if ((op->isCall() && !checked) || (op->code() == CPUI_LOAD)) { // loads crossing calls
     for(i=0;i<data.numCalls();++i) {
       callop = data.getCallSpecs(i)->getOp();
       if (vn->getCover()->contain(callop,2)) return false;
@@ -3578,7 +3621,7 @@ bool ActionMarkImplied::checkImpliedCover(Funcdata &data,Varnode *vn)
   }
   for(i=0;i<op->numInput();++i) {
     defvn = op->getIn(i);
-    if (defvn->isConstant()) continue;
+    if (defvn->isConstant() || defvn->isAnnotation()) continue;	// Sextant: a call's target has no HighVariable
     if (data.getMerge().inflateTest(defvn,vn->getHigh()))	// Test for intersection
       return false;
   }

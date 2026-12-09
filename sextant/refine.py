@@ -15,6 +15,9 @@ and how far the index goes, the kind of value; and where these pointers and the 
     constant the callers give);
   * a pointer only indexed points to the elements of an array (int *, or a structure as large as the step between
     elements), so that the decompiler prints p[i] and p[i].field_4;
+  * a pointer loaded from a field and used in turn is a structure of its own (strm->state), a field's type the
+    pointer to it; a function whose address a field holds, called through it with the pointer (it->visit(it)),
+    gets the type of its parameter;
   * the same pointer handed from function to function (arguments, return values, the result of a call) is the
     same structure everywhere: the accesses of every function it goes through make one structure, and each gets
     the type: the parameters and return values in the prototypes, the results of library calls (malloc) in the
@@ -101,6 +104,9 @@ class FunctionAccesses:
     flags: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     returns: list[tuple[str, int]] = field(default_factory=list)
     calls: dict[int, Call] = field(default_factory=dict)
+    stores: dict[str, dict[int, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
+    holds: list[tuple[str, int, str]] = field(default_factory=list)      # root, offset, the pointer stored there
+    roots: set[str] = field(default_factory=set)                         # every root named
 
 
 def _addr(text: str) -> int | None:
@@ -139,6 +145,15 @@ def parse_accesses(address: int, text: str) -> FunctionAccesses:
                 fa.flags[w[1]].add(int(w[2]))
             elif k == "returns" and len(w) >= 3:
                 fa.returns.append((w[1], int(w[2])))
+            elif k == "stores" and len(w) >= 4:
+                fa.stores[w[1]][int(w[2])].add(int(w[3], 16))
+            elif k == "holds" and len(w) >= 4:
+                fa.holds.append((w[1], int(w[2]), w[3]))
+                fa.roots.add(w[3])
+            else:
+                continue
+            if k in ("access", "link", "pass", "use", "from", "icall", "flags", "returns", "stores", "holds"):
+                fa.roots.add(w[1])
         except ValueError:
             continue
     return fa
@@ -262,6 +277,9 @@ def describe(node) -> str:
     f, root = node
     if root == "r":
         return f"{f:x} return value"
+    if "." in root:
+        base, *path = root.split(".")
+        return describe((f, base)) + "".join(f", the pointer at +{o}" for o in path)
     if root.startswith("p"):
         return f"{f:x} parameter {int(root[1:]) + 1}"
     return f"{f:x} result of the call at {root[1:]}"
@@ -325,6 +343,7 @@ class Recoverer:
         self.cache: dict[int, FunctionAccesses | None] = {}
         self.callers_cache: dict[int, list[int]] = {}
         self.provisional: set[int] = set()       # functions given a stand-in prototype in the decompiler
+        self.visiting: set[int] = set()          # functions whose callees are being prepared
         self.pointer_size = program.binary.bits // 8
 
     # ------------------------------------------------------------------------------- what is known ---
@@ -339,7 +358,11 @@ class Recoverer:
         sees what the function hands them (a pointer it got and passes on unchanged sets no register the
         decompiler would notice)"""
         if address not in self.cache:
-            self.prepare(address)
+            self.visiting.add(address)
+            try:
+                self.prepare(address)
+            finally:
+                self.visiting.discard(address)
             self.cache[address] = self._raw(address)
         return self.cache[address]
 
@@ -364,7 +387,12 @@ class Recoverer:
             if c in self.provisional or self.p.prototype(c) is not None or self.p.analysis.functions[c].thunk_of:
                 continue
             self.provisional.add(c)
-            fa = self.cache.get(c) or self._raw(c)
+            # the callee's own analysis, its callees prepared first (each function is decompiled once); a call
+            # back into a function being prepared uses what the decompiler finds without
+            if c in self.cache or (c not in self.visiting and len(self.visiting) < 24):
+                fa = self.accesses(c)
+            else:
+                fa = self._raw(c)
             if fa is None:
                 continue
             decl = _prototype(self.p, fa, {}, None, f"sub_{c:x}")
@@ -430,6 +458,8 @@ class Recoverer:
             return False
         if root == "r":
             return fa.ret_size in (0, self.pointer_size)
+        if "." in root:
+            return root in fa.roots
         if root.startswith("p"):
             i = int(root[1:])
             return any(p.index == i and p.size == self.pointer_size for p in fa.params)
@@ -456,6 +486,13 @@ class Recoverer:
         for rt, off in fa.returns:                           # returned
             if rt == root and off == 0:
                 out.append((f, "r"))
+        for rt, off, held in fa.holds:                       # stored in a field, then loaded from it in here
+            if held == root:
+                out.append((f, f"{rt}.{off:x}"))
+            elif f"{rt}.{off:x}" == root:
+                out.append((f, held))
+        if "." in root:                                      # a pointer loaded from a field: no more ways
+            return out
         if root.startswith("p"):                             # received from a caller
             i = int(root[1:])
             if self.followable(f):
@@ -470,17 +507,70 @@ class Recoverer:
                 out.append((call.callee, "r"))
         return out
 
-    def group(self, start, propagate: bool = True) -> list:
-        """the places the pointer in start goes through, as is (offset 0), every way"""
-        seen = [start]
-        if not propagate:
-            return seen
-        todo = [start]
+    def _bfs(self, seen: list, todo: list):
         while todo and len(seen) < MAX_FUNCTIONS:
             for m in self.neighbours(todo.pop()):
                 if m not in seen and self.valid(m):
                     seen.append(m)
                     todo.append(m)
+
+    def targets(self, members) -> dict[int, set[int]]:
+        """offset -> the functions whose address is stored in that field (the functions it calls)"""
+        out = defaultdict(set)
+        for f, root in members:
+            fa = self.accesses(f)
+            if fa is None:
+                continue
+            for off, consts in fa.stores.get(root, {}).items():
+                out[off] |= {c for c in consts if self.followable(c)}
+        return out
+
+    def called_with(self, members, off: int) -> list[tuple[int, str]]:
+        """the arguments, among the members, that calls through the function pointer at off get: (index, root
+        of the member) for each"""
+        out = []
+        for f, root in members:
+            fa = self.accesses(f)
+            if fa is None or off not in fa.icalls.get(root, {}):
+                continue
+            site = fa.icalls[root][off][0]
+            for rt, o, st, callee, arg in fa.passes:
+                if st == site and o == 0 and callee is None and (f, rt) in members:
+                    out.append((arg, rt))
+        return out
+
+    def group(self, start, propagate: bool = True) -> list:
+        """the places the pointer in start goes through, as is (offset 0), every way; the functions a field
+        holds and calls with the pointer (it->visit(it), visit = show) get it too"""
+        seen = [start]
+        if not propagate:
+            return seen
+        self._bfs(seen, [start])
+        while len(seen) < MAX_FUNCTIONS:
+            new = []
+            for off, funcs in self.targets(seen).items():
+                for arg, _ in self.called_with(seen, off):
+                    new += [(t, f"p{arg}") for t in funcs if (t, f"p{arg}") not in seen and self.valid((t, f"p{arg}"))]
+            if not new:
+                break
+            new = list(dict.fromkeys(new))
+            seen += new
+            self._bfs(seen, list(new))
+        return seen
+
+    def nested(self, members, off: int) -> list:
+        """the places holding the pointer stored in the members' field at off (a structure inside)"""
+        start = []
+        for f, root in members:
+            fa = self.accesses(f)
+            if fa is None or root == "r":
+                continue
+            n = f"{root}.{off:x}"
+            if n in fa.roots and len(n.split(".")) <= 4:
+                start.append((f, n))
+            start += [(f, held) for rt, o, held in fa.holds if rt == root and o == off]
+        seen = list(dict.fromkeys(start))
+        self._bfs(seen, list(seen))
         return seen
 
     def user_type(self, node) -> str | None:
@@ -488,6 +578,8 @@ class Recoverer:
         elements: it is kept, and handed on"""
         f, root = node
         p = self.p
+        if "." in root:                              # a pointer loaded from a field: the field's type decides
+            return None
         if root.startswith("c"):
             site = int(root[1:], 16)
             func = p.call_type(site)
@@ -531,7 +623,7 @@ class Recoverer:
     def object_size(self, fa: FunctionAccesses, root: str) -> int:
         """the size of what the pointer points to, when an allocation or a whole fill or copy says it"""
         size = 0
-        if root.startswith("c"):
+        if root.startswith("c") and "." not in root:
             call = fa.calls.get(int(root[1:], 16))
             args = ALLOCATORS.get(self.name_of(call.callee)) if call is not None else None
             if args and all(a in call.consts for a in args):
@@ -726,9 +818,11 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
                 return f"auto_{_ident(func_name.get(f) or f'sub_{f:x}')}"
         f, root = members[0]
         base = f"auto_{_ident(func_name.get(f) or f'sub_{f:x}')}"
-        return f"{base}_{int(root[1:]) + 1}" if root.startswith("p") else base
+        return f"{base}_{int(root[1:]) + 1}" if root.startswith("p") and "." not in root else base
 
-    def build(members, depth=0) -> str | None:
+    building: list[tuple[set, str]] = []            # the structures being made (for pointers back to them)
+
+    def build(members, depth=0, hint: str | None = None) -> str | None:
         """the type of the pointer the members hold ("struct x *", "int *"), declaring what it needs"""
         for m in members:
             t = r.user_type(m)
@@ -755,8 +849,15 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
             return ptr
         if not fields and not sub:
             return None
-        tag = new_tag(tag_for(members))
+        tag = new_tag(hint or tag_for(members))
         self_t = f"struct {tag}"
+        building.append((set(members), self_t))
+        try:
+            return declare(members, depth, tag, self_t, lay, sub, fields)
+        finally:
+            building.pop()
+
+    def declare(members, depth, tag, self_t, lay, sub, fields) -> str | None:
         # what callees see inside the structure: their own types, placed as fields
         inner: dict[int, tuple[str, int]] = {}
         for off, node in sorted(sub.items()):
@@ -774,6 +875,26 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
             if t is not None and t.endswith("*"):
                 assign(m, t)
                 inner[off] = (t[:-1].strip(), sizes.get(t, 0))
+        # the structures the fields point to (a pointer loaded from a field, then used: state in a z_stream)
+        pointed: dict[int, str] = {}
+        for o, s in fields:
+            if depth >= 3 or s.call is not None or s.element or not (s.pointer or s.kind == "p"):
+                continue
+            nm = r.nested(members, o)
+            if not nm:
+                continue
+            if s.link:                               # the structure itself: what holds it gets its type
+                assign([x for x in nm if x not in done], f"{self_t} *")
+                continue
+            t = next((f"{bt} *" for ms, bt in building if any(x in ms for x in nm)), None)
+            if t is None:
+                t = next((types.get(x) or r.user_type(x) for x in nm if x in done), None)
+            todo = [x for x in nm if x not in done]
+            if t is None and todo:
+                t = build(todo, depth + 1, f"{tag}_{o:x}")
+            if t is not None:
+                assign(todo, t)
+                pointed[o] = t
         names = _names(fields)
         lines = ["#pragma pack(push, 1)", f"struct {tag} {{"]
         pos = 0
@@ -815,7 +936,7 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
                 lines.append(f"    {ret} (*{name})({', '.join(args) or 'void'});")
                 pos = o + max(s.size, r.pointer_size)
                 continue
-            t = _scalar(s, self_t)
+            t = pointed.get(o) or _scalar(s, self_t)
             if not t:
                 lines.append(f"    char {name}[{s.size}];")
                 pos = o + s.size
@@ -850,7 +971,7 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
                 if p.pointer and p.size == r.pointer_size:
                     starts.append((a, f"p{p.index}"))
         if locals_ and param is None:
-            starts += [(a, root) for root in fa.accesses if root.startswith("c")]
+            starts += [(a, root) for root in fa.accesses if root.startswith("c") and "." not in root]
     for start in starts:
         if start in done:
             continue
@@ -864,13 +985,14 @@ def recover(program, address, param: int | None = None, propagate: bool = True, 
         rec.groups.append(Group(members, r.layout(members), t))
     rec.types = "\n\n".join(decls)
     # the prototypes of every function a type went to, and the types of the calls whose callee keeps its own
-    for f in sorted({f for f, root in types if not root.startswith("c")}):
-        params = {int(root[1:]): t for (g, root), t in types.items() if g == f and root.startswith("p")}
+    for f in sorted({f for f, root in types if not root.startswith("c") and "." not in root}):
+        params = {int(root[1:]): t for (g, root), t in types.items()
+                  if g == f and root.startswith("p") and "." not in root}
         decl = _prototype(program, r.accesses(f), params, types.get((f, "r")), func_name.get(f) or f"sub_{f:x}")
         if decl and decl != program.prototypes().get(f):
             rec.prototypes[f] = decl
     for (f, root), t in types.items():
-        if not root.startswith("c"):
+        if not root.startswith("c") or "." in root:
             continue
         site = int(root[1:], 16)
         fa = r.accesses(f)

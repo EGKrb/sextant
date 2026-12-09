@@ -204,3 +204,40 @@ def test_rename_field(sample):
         refine.rename_field(p, "auto_new_item", "hits", "next")      # taken
     assert main(["field", path, "auto_new_item", "field_0", "key"]) in (0, None)
     assert "->key" in Program.open(path).decompile(at(p, "new_item"))
+
+
+def test_function_called_through_a_field(sample):
+    # new_item stores show in it->visit, run calls it->visit(it): show gets the structure too
+    p = Program.open(sample(HEAP))
+    rec = refine.recover(p, at(p, "new_item"))
+    assert rec.prototypes[at(p, "show")] == "void show(struct auto_new_item *param_1)"
+    c = p.decompile(at(p, "show"))
+    assert "param_1->field_28[param_1->field_0 & 7]" in c          # it->hits[it->key & 7]: (i + 10) * 4
+    assert "flags" not in c                                         # key & 7 is an index, not a flag test
+
+
+def test_structure_inside(sample):
+    # zlib: strm->state, a pointer loaded from the z_stream, is a structure of its own (deflate_state), whose
+    # first field points back to the z_stream
+    p = Program.open(sample("zlibtest-x64-symbols.exe"))
+    fa = refine.function_accesses(p, at(p, "deflateEnd"))
+    assert "p0.28" in fa.roots and any(a.offset == 8 for a in fa.accesses["p0.28"])
+    rec = refine.recover(p, at(p, "deflateEnd"))
+    outer = p.types.lookup("struct auto_deflateEnd_1")
+    inner = {f.offset: f for f in outer.fields}[0x28]
+    assert str(inner.type) == "struct auto_deflateEnd_1_28 *"
+    state = inner.type.target
+    assert str({f.offset: f for f in state.fields}[0].type) == "struct auto_deflateEnd_1 *"
+    assert state.size == 0x1720
+    assert len(rec.structures) == 2
+    c = p.decompile(at(p, "deflateEnd"))
+    assert "paVar3 = param_1->field_28" in c and "paVar3->field_0 == param_1" in c
+
+
+def test_each_function_decompiled_once(sample, monkeypatch):
+    p = Program.open(sample("zlibtest-x64-symbols.exe"))
+    seen = []
+    original = refine.function_accesses
+    monkeypatch.setattr(refine, "function_accesses", lambda prog, a: seen.append(a) or original(prog, a))
+    refine.recover(p, sorted(p.analysis.functions), apply=False)
+    assert len(seen) == len(set(seen))

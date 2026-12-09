@@ -563,6 +563,8 @@ namespace
             gArch->init(*gStore);
             // read-only memory is constant (Ghidra's "readonly" option)
             gArch->readonlypropagate = true;
+            // a function whose flow runs into data fails anyway: sooner (100000 by default, about ten seconds)
+            gArch->max_instructions = 20000;
             ApplyContexts();
             DefineTypes();
             AddDataSymbols();
@@ -584,7 +586,7 @@ namespace
 
     // ------------------------------------------------------------------------- memory accesses ---
     // How a function uses pointers, for Sextant to recover structures and arrays. A root is where a pointer comes
-    // from: a parameter (p<index>) or the result of a call (c<call address>).
+    // from: a parameter (p<index>) or the result of a call (c<call address>), then the pointers loaded from it.
     //   param <index> <size> <kind> <pointer 0|1>      the function's parameters (kind: p pointer, f float, i other)
     //   ret <size> <kind>                               its return value (size 0: void)
     //   call <address> <callee|-> <result size> [<argument>=<constant>...]   each call (- : an indirect one)
@@ -599,6 +601,9 @@ namespace
     //   flags <root> <offset>                           the value loaded from root + offset is only tested by bits
     //   from <root> <offset> <call> <callee|->          the value stored at root + offset is a call's result
     //   returns <root> <offset>                         root + offset is the function's return value
+    //   stores <root> <offset> <constant>               a constant (a function's address...) stored at root + offset
+    //   holds <root> <offset> <root>                    another pointer stored at root + offset
+    // A root may go on through pointers loaded on the way: p0.28 is the pointer loaded from parameter 0 + 0x28.
 
     char Kind(Datatype* t)
     {
@@ -727,10 +732,24 @@ namespace
     {
         int param = -1;             // a parameter
         uint64_t call = 0;          // or the address of the call whose result it is
+        std::vector<int64_t> path;  // then the pointers loaded on the way: root + path[0], then + path[1]...
         bool valid() const { return param >= 0 || call != 0; }
-        bool operator==(const Root & o) const { return param == o.param && call == o.call; }
-        bool operator<(const Root & o) const { return param != o.param ? param < o.param : call < o.call; }
-        std::string name() const { return param >= 0 ? "p" + std::to_string(param) : "c" + Hex(call); }
+        bool operator==(const Root & o) const { return param == o.param && call == o.call && path == o.path; }
+        bool operator<(const Root & o) const
+        {
+            if(param != o.param)
+                return param < o.param;
+            if(call != o.call)
+                return call < o.call;
+            return path < o.path;
+        }
+        std::string name() const
+        {
+            std::string s = param >= 0 ? "p" + std::to_string(param) : "c" + Hex(call);
+            for(int64_t o : path)
+                s += "." + Hex((uint64_t)o);
+            return s;
+        }
     };
 
     struct Walker
@@ -764,6 +783,22 @@ namespace
                         return FAIL;
                     root.call = op->getAddr().getOffset();
                     return ROOT;
+                case CPUI_LOAD:
+                {
+                    // a pointer loaded from root + offset (a structure inside, as state in a z_stream): a root of
+                    // its own, named by the way to it
+                    if(vn->getSize() != (int4)gArch->getDefaultDataSpace()->getAddrSize())
+                        return FAIL;
+                    Root inner;
+                    int64_t o = 0, e = 0;
+                    Walker sub{fd, open};
+                    if(sub.Walk(op->getIn(1), phi, inner, o, e, depth + 1) != ROOT || e != 0 || o < 0
+                       || inner.path.size() >= 3)
+                        return FAIL;
+                    inner.path.push_back(o);
+                    root = inner;
+                    return ROOT;
+                }
                 case CPUI_COPY:
                 case CPUI_CAST:
                     vn = op->getIn(0);
@@ -780,7 +815,15 @@ namespace
                     else if(element == 0)
                     {
                         element = (int64_t)op->getIn(2)->getOffset();
-                        bound = Bound(fd, op->getIn(1));
+                        // p + (i + 10): the constant moves the start
+                        Varnode* index = op->getIn(1);
+                        while(index->isWritten() && index->getDef()->code() == CPUI_INT_ADD
+                              && index->getDef()->getIn(1)->isConstant())
+                        {
+                            offset += Signed(index->getDef()->getIn(1)) * element;
+                            index = index->getDef()->getIn(0);
+                        }
+                        bound = Bound(fd, index);
                     }
                     else
                         return FAIL;
@@ -828,6 +871,23 @@ namespace
                             continue;
                         base = op->getIn(1 - k);
                         index = m->getIn(0);
+                        // (i + 10) * 4: the constant inside the multiplication moves the start
+                        while(index->isWritten() && index->getDef()->code() == CPUI_INT_ADD
+                              && index->getDef()->getIn(1)->isConstant())
+                        {
+                            add += Signed(index->getDef()->getIn(1)) * size;
+                            index = index->getDef()->getIn(0);
+                        }
+                        while(index->isWritten() && (index->getDef()->code() == CPUI_INT_ZEXT
+                              || index->getDef()->code() == CPUI_INT_SEXT) && index->getDef()->getIn(0)->isWritten()
+                              && index->getDef()->getIn(0)->getDef()->code() == CPUI_INT_ADD
+                              && index->getDef()->getIn(0)->getDef()->getIn(1)->isConstant())
+                        {
+                            // ZEXT(i + 10): the same, through the extension
+                            Varnode* in = index->getDef()->getIn(0);
+                            add += Signed(in->getDef()->getIn(1)) * size;
+                            index = in->getDef()->getIn(0);
+                        }
                         extra = add;
                     }
                     offset += extra;
@@ -973,6 +1033,23 @@ namespace
     }
 
     // a value only tested or changed by bits with constants (flags)
+    // a masked value only compared (flags & 1) == 0, not used as a number (an index: i & 7)
+    bool BitTest(Varnode* vn)
+    {
+        if(vn->hasNoDescend())
+            return false;
+        for(auto it = vn->beginDescend(); it != vn->endDescend(); ++it)
+        {
+            const OpCode c = (*it)->code();
+            if(c == CPUI_INT_EQUAL || c == CPUI_INT_NOTEQUAL || c == CPUI_CBRANCH || c == CPUI_BOOL_NEGATE)
+                continue;
+            if((c == CPUI_INT_OR || c == CPUI_INT_XOR || c == CPUI_INT_AND) && (*it)->getOut())
+                continue;           // more bits (cleared, then set and stored back)
+            return false;
+        }
+        return true;
+    }
+
     bool OnlyBits(Varnode* vn)
     {
         int uses = 0;
@@ -980,8 +1057,14 @@ namespace
         {
             PcodeOp* op = *it;
             const OpCode c = op->code();
-            if((c == CPUI_INT_AND || c == CPUI_INT_OR || c == CPUI_INT_XOR) && op->numInput() == 2
+            if((c == CPUI_INT_OR || c == CPUI_INT_XOR) && op->numInput() == 2
                && (op->getIn(0)->isConstant() || op->getIn(1)->isConstant()))
+            {
+                ++uses;
+                continue;
+            }
+            if(c == CPUI_INT_AND && op->numInput() == 2 && (op->getIn(0)->isConstant() || op->getIn(1)->isConstant())
+               && op->getOut() && BitTest(op->getOut()))
             {
                 ++uses;
                 continue;
@@ -1069,6 +1152,18 @@ namespace
                     if(v->isWritten() && (v->getDef()->code() == CPUI_CALL || v->getDef()->code() == CPUI_CALLIND))
                         out << "from " << r << " " << offset << " " << Hex(v->getDef()->getAddr().getOffset()) << " "
                             << CalleeOf(fd, v->getDef()) << "\n";
+                    // a constant stored (a function's address: what the field calls)
+                    if(v->isWritten() && v->getDef()->code() == CPUI_PTRSUB && v->getDef()->getIn(0)->isConstant()
+                       && v->getDef()->getIn(0)->getOffset() == 0 && v->getDef()->getIn(1)->isConstant())
+                        out << "stores " << r << " " << offset << " " << Hex(v->getDef()->getIn(1)->getOffset()) << "\n";
+                    else if(v->isConstant() && v->getSize() >= 4 && v->getOffset() != 0)
+                        out << "stores " << r << " " << offset << " " << Hex(v->getOffset()) << "\n";
+                    // another pointer stored (s = malloc(...); strm->state = s): what the field points to
+                    Root held;
+                    int64_t ho = 0, he = 0;
+                    Walker hw{fd};
+                    if(hw.Walk(value, nullptr, held, ho, he) == Walker::ROOT && ho == 0 && he == 0 && !(held == root))
+                        out << "holds " << r << " " << offset << " " << held.name() << "\n";
                 }
             }
             else if(code == CPUI_CALL || code == CPUI_CALLIND)
@@ -1310,11 +1405,30 @@ int main(int argc, char** argv)
             args >> a;
             std::getline(args, rest);
             auto & table = command == "proto" ? gProtos : gDataTypes;
+            const uint64_t address = std::stoull(a, nullptr, 16);
             if(rest.find_first_not_of(' ') == std::string::npos)
-                table.erase(std::stoull(a, nullptr, 16));
+            {
+                table.erase(address);
+                gDirty = true;     // a function already made keeps its prototype: build again
+            }
             else
-                table[std::stoull(a, nullptr, 16)] = rest;
-            gDirty = true;     // functions already made keep their prototype: build again
+            {
+                table[address] = rest;
+                if(command == "proto" && gArch && !gDirty)
+                {
+                    // a function already made takes the new prototype now; the others when they are made
+                    Funcdata* fd = gArch->symboltab->getGlobalScope()->findFunction(
+                        Address(gArch->getDefaultCodeSpace(), address));
+                    if(fd)
+                    {
+                        if(fd->isProcStarted())
+                            fd->clear();       // decompiled already: what it found goes, the prototype stays
+                        ApplyPrototype(fd);
+                    }
+                }
+                else
+                    gDirty = true;
+            }
             Reply(true, "");
         }
         else if(command == "callproto")

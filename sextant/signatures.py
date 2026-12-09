@@ -212,7 +212,9 @@ class SignatureSet:
             for i in self._grams.get(g, ()):
                 votes[i] = votes.get(i, 0) + 1
         need = max(2, int(len(grams) * 0.3))
-        ranked = sorted((v, i) for i, v in votes.items() if v >= need)[-4 * limit:]
+        # a wide pool: a family of look-alikes (the printf functions) can fill a narrow one with its weaker
+        # members, leaving out the best and making a weaker one look unique
+        ranked = sorted((v, i) for i, v in votes.items() if v >= need)[-24 * limit:]
         a = _tokens(shape)[:600]
         out = []
         for _, i in ranked:
@@ -237,11 +239,13 @@ def _tokens(shape: bytes) -> list[int]:
 
 
 def _sampled_grams(shape: bytes) -> set[int]:
-    """runs of four mnemonics (8 bytes of the shape), a quarter of them: the same quarter for every function
-    within one process (the hash of bytes is only stable within a process, which is all the index needs)"""
+    """runs of four mnemonics (8 bytes of the shape), a quarter of them: the same quarter for every function and
+    every run (CRC-32, not Python's hash of bytes, which changes from one process to the next: the functions
+    found by their look would too)"""
     out = set()
+    crc = zlib.crc32
     for i in range(0, len(shape) - 7, 2):
-        h = hash(shape[i:i + 8])
+        h = crc(shape[i:i + 8])
         if not h & 3:
             out.add(h)
     return out

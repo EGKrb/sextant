@@ -50,3 +50,4 @@ for v in v1 v2; do
 done
 # pseudocode refinement: a structure reached only through pointers, arrays, a list, calls' results used once
 "$CLANG" --target=x86_64-linux-gnu $FLAGS -fno-builtin -static -Wl,-e,_start -o refine-x86_64-linux-gnu.elf src/refine.c
+"$CLANG" --target=x86_64-linux-gnu $FLAGS -fno-builtin -static -Wl,-e,_start -o heap-x86_64-linux-gnu.elf src/heap.c

@@ -126,6 +126,10 @@ class Decompiler:
             self._command(line)
         for a, f in protos.items():
             self._command(f"proto {a:x} {typesys.encode_func(f)}")
+        for a in p.call_types():                       # the prototypes given to single calls
+            f = p.call_type(a)
+            if f is not None:
+                self._command(f"callproto {a:x} {typesys.encode_func(f)}")
         globals_ = self._globals()
         for a in p.data_types():
             t = p.data_type(a)

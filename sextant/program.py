@@ -166,6 +166,26 @@ class Program:
         self.db.set_prototype(address, decl)
         self._changed()
 
+    def call_types(self) -> dict[int, str]:
+        """call address -> the prototype the call is given there (void *malloc(size_t) seen as struct x *...)"""
+        return self._cached("call_types", lambda: self.db.call_types())
+
+    def set_call_type(self, address: int, decl: str | None):
+        """the prototype of the function called at address, for that call only"""
+        if decl:
+            self.types.parse_prototype(decl)          # raises CParseError
+        self.db.set_call_type(address, decl)
+        self._changed()
+
+    def call_type(self, address: int) -> typesys.Func | None:
+        decl = self.call_types().get(address)
+        if decl:
+            try:
+                return self.types.parse_prototype(decl)
+            except typesys.CParseError:
+                return None
+        return None
+
     def prototype(self, address: int) -> typesys.Func | None:
         """the user's prototype of the function at address, or the system's when its name is a known function
         (an import, or a library function a signature or a symbol named)"""

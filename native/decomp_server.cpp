@@ -284,6 +284,7 @@ namespace
     // user types: the definition commands in order, the prototypes of functions, the types of globals
     std::vector<std::string> gTypeLines;
     std::map<uint64_t, std::string> gProtos;
+    std::map<uint64_t, std::string> gCallProtos;     // call address -> the prototype the call is given there
 
     std::string NextToken(std::istringstream & in)
     {
@@ -429,27 +430,13 @@ namespace
                         const std::string fname = NextToken(in);
                         fields.emplace_back(i, offset, fname, ReadType(in));
                     }
-                    // the layout is given (Sextant computed it): through the decompiler's own exchange format
+                    // the layout is given (Sextant computed it)
                     Datatype* t = types->findByName(name);
                     if(!t)
                         t = types->getTypeStruct(name);
                     if(!t->isIncomplete())
                         continue;
-                    std::ostringstream xml;
-                    XmlEncode encoder(xml);
-                    encoder.openElement(ELEM_TYPE);
-                    encoder.writeString(ATTRIB_NAME, name);
-                    encoder.writeUnsignedInteger(ATTRIB_ID, t->getId());
-                    encoder.writeString(ATTRIB_METATYPE, t->getMetatype() == TYPE_UNION ? "union" : "struct");
-                    encoder.writeSignedInteger(ATTRIB_SIZE, size);
-                    encoder.writeSignedInteger(ATTRIB_ALIGNMENT, align);
-                    for(auto & f : fields)
-                        f.encode(encoder);
-                    encoder.closeElement(ELEM_TYPE);
-                    std::istringstream source(xml.str());
-                    XmlDecode decoder(gArch.get());
-                    decoder.ingestStream(source);
-                    types->decodeType(decoder);
+                    types->setLayout(fields, t, size, align);
                 }
             }
             catch(const LowlevelError & e)
@@ -477,6 +464,33 @@ namespace
         catch(const LowlevelError & e)
         {
             std::cerr << "prototype: " << e.explain << "\n";
+        }
+    }
+
+    // the prototypes given to calls made by this function (struct x *malloc(size_t) where malloc's result is a
+    // struct x)
+    void ApplyCallPrototypes(Funcdata* fd)
+    {
+        if(gCallProtos.empty())
+            return;
+        AddrSpace* space = gArch->getDefaultCodeSpace();
+        for(auto & c : gCallProtos)
+        {
+            try
+            {
+                std::istringstream in(c.second);
+                NextToken(in);      // "f"
+                PrototypePieces pieces;
+                ReadPrototype(in, pieces);
+                std::unique_ptr<FuncProto> fp(new FuncProto());
+                fp->setInternal(pieces.model ? pieces.model : gArch->defaultfp, gArch->types->getTypeVoid());
+                fp->setPieces(pieces);
+                fd->getOverride().insertProtoOverride(Address(space, c.first), fp.release());
+            }
+            catch(const LowlevelError & e)
+            {
+                std::cerr << "call prototype: " << e.explain << "\n";
+            }
         }
     }
 
@@ -530,6 +544,7 @@ namespace
         gConstant.clear();
         gTypeLines.clear();
         gProtos.clear();
+        gCallProtos.clear();
         gDataTypes.clear();
         gTarget = target;
         return Build(error);
@@ -568,15 +583,22 @@ namespace
     }
 
     // ------------------------------------------------------------------------- memory accesses ---
-    // How a function uses its parameters as pointers, for Sextant to recover structures and arrays:
+    // How a function uses pointers, for Sextant to recover structures and arrays. A root is where a pointer comes
+    // from: a parameter (p<index>) or the result of a call (c<call address>).
     //   param <index> <size> <kind> <pointer 0|1>      the function's parameters (kind: p pointer, f float, i other)
     //   ret <size> <kind>                               its return value (size 0: void)
-    //   access <param> <offset> <size> <load|store> <pointer 0|1> <element> <kind>
-    //       a load or store at parameter + offset; element > 0: indexed (an array of elements of that size),
-    //       -1: indexed in bytes (elements of an unknown size);
-    //       kind: the value's (p pointer, f float, i other)
-    //   link <param> <offset>                           the pointer at parameter + offset is to the same type
-    //   pass <param> <offset> <callee> <argument>       parameter + offset given to a function
+    //   call <address> <callee|-> <result size> [<argument>=<constant>...]   each call (- : an indirect one)
+    //   access <root> <offset> <size> <load|store> <pointer 0|1> <element> <kind> <bound>
+    //       a load or store at root + offset; element > 0: indexed (an array of elements of that size), -1: indexed
+    //       in bytes (elements of an unknown size); kind: the value's; bound: how many elements the index goes
+    //       over (c<count>, p<parameter> the count a parameter gives, - unknown)
+    //   link <root> <offset>                            the pointer at root + offset is to the same type
+    //   pass <root> <offset> <call> <callee|-> <argument>   root + offset given to a function
+    //   use <root> <offset> <call> <callee|-> <argument>    the value loaded from root + offset given to a function
+    //   icall <root> <offset> <call> <arguments> <result size>   the value loaded from root + offset is called
+    //   flags <root> <offset>                           the value loaded from root + offset is only tested by bits
+    //   from <root> <offset> <call> <callee|->          the value stored at root + offset is a call's result
+    //   returns <root> <offset>                         root + offset is the function's return value
 
     char Kind(Datatype* t)
     {
@@ -604,35 +626,144 @@ namespace
         return vn->getHigh() && vn->getHigh()->getType()->getMetatype() == TYPE_PTR;
     }
 
+    // through copies, casts and extensions
+    Varnode* Strip(Varnode* v)
+    {
+        for(int i = 0; i < 8 && v->isWritten(); ++i)
+        {
+            const OpCode c = v->getDef()->code();
+            if(c != CPUI_COPY && c != CPUI_CAST && c != CPUI_INT_ZEXT && c != CPUI_INT_SEXT)
+                break;
+            v = v->getDef()->getIn(0);
+        }
+        return v;
+    }
+
+    int ParamIndex(Funcdata* fd, Varnode* vn)
+    {
+        if(!vn->isInput())
+            return -1;
+        const FuncProto & proto = fd->getFuncProto();
+        for(int4 i = 0; i < proto.numParams(); ++i)
+            if(proto.getParam(i)->getAddress() == vn->getAddr())
+                return i;
+        return -1;
+    }
+
+    std::string CalleeOf(Funcdata* fd, PcodeOp* op)
+    {
+        if(op->code() != CPUI_CALL)
+            return "-";
+        FuncCallSpecs* spec = fd->getCallSpecs(op);
+        if(!spec || spec->getEntryAddress().isInvalid())
+            return "-";
+        return Hex(spec->getEntryAddress().getOffset());
+    }
+
+    // how many elements an index goes over: a mask (i & 3), or the bound a loop compares its counter with
+    std::string Bound(Funcdata* fd, Varnode* idx)
+    {
+        idx = Strip(idx);
+        if(idx->isWritten() && idx->getDef()->code() == CPUI_INT_AND && idx->getDef()->getIn(1)->isConstant())
+        {
+            const uint64_t m = idx->getDef()->getIn(1)->getOffset();
+            if(m < 0x100000 && ((m + 1) & m) == 0)
+                return "c" + std::to_string(m + 1);
+        }
+        // the counter, and the counter + 1 (what a loop compares, before or after the step)
+        std::vector<Varnode*> counters{idx};
+        if(idx->isWritten() && idx->getDef()->code() == CPUI_MULTIEQUAL)
+            for(int4 i = 0; i < idx->getDef()->numInput(); ++i)
+            {
+                Varnode* in = idx->getDef()->getIn(i);
+                if(in->isWritten() && in->getDef()->code() == CPUI_INT_ADD && in->getDef()->getIn(0) == idx
+                   && in->getDef()->getIn(1)->isConstant() && in->getDef()->getIn(1)->getOffset() == 1)
+                    counters.push_back(in);
+            }
+        std::vector<Varnode*> seen = counters;
+        for(size_t k = 0; k < seen.size() && k < 16; ++k)          // and their copies and extensions
+            for(auto it = seen[k]->beginDescend(); it != seen[k]->endDescend(); ++it)
+            {
+                const OpCode c = (*it)->code();
+                if((c == CPUI_INT_ZEXT || c == CPUI_INT_SEXT || c == CPUI_COPY || c == CPUI_CAST) && (*it)->getOut())
+                    seen.push_back((*it)->getOut());
+            }
+        for(Varnode* v : seen)
+            for(auto it = v->beginDescend(); it != v->endDescend(); ++it)
+            {
+                PcodeOp* op = *it;
+                const OpCode c = op->code();
+                Varnode* other = nullptr;
+                int64_t add = 0;
+                if(c == CPUI_INT_NOTEQUAL || c == CPUI_INT_EQUAL)
+                    other = op->getIn(op->getIn(0) == v ? 1 : 0);
+                else if((c == CPUI_INT_LESS || c == CPUI_INT_SLESS) && op->getIn(0) == v)
+                    other = op->getIn(1);
+                else if((c == CPUI_INT_LESSEQUAL || c == CPUI_INT_SLESSEQUAL) && op->getIn(0) == v)
+                {
+                    other = op->getIn(1);
+                    add = 1;
+                }
+                if(!other)
+                    continue;
+                other = Strip(other);
+                if(other->isConstant())
+                {
+                    const int64_t n = Signed(other) + add;
+                    if(n > 0 && n < 0x100000)
+                        return "c" + std::to_string(n);
+                }
+                else
+                {
+                    const int p = ParamIndex(fd, other);
+                    if(p >= 0)
+                        return "p" + std::to_string(p);
+                }
+            }
+        return "-";
+    }
+
+    struct Root
+    {
+        int param = -1;             // a parameter
+        uint64_t call = 0;          // or the address of the call whose result it is
+        bool valid() const { return param >= 0 || call != 0; }
+        bool operator==(const Root & o) const { return param == o.param && call == o.call; }
+        bool operator<(const Root & o) const { return param != o.param ? param < o.param : call < o.call; }
+        std::string name() const { return param >= 0 ? "p" + std::to_string(param) : "c" + Hex(call); }
+    };
+
     struct Walker
     {
         Funcdata* fd;
         std::vector<PcodeOp*> open;                      // the phi nodes being walked through
         std::vector<int64_t> links;                      // offsets whose pointer leads back to the same base
+        std::string bound = "-";                         // the index's bound, when indexed
 
-        enum { FAIL, PARAM, CYCLE };
+        enum { FAIL, ROOT, CYCLE };
 
-        // vn = (a parameter) + offset [+ index * element]; CYCLE: vn = (the value of phi) + offset
-        int Walk(Varnode* vn, PcodeOp* phi, int & param, int64_t & offset, int64_t & element, int depth = 0)
+        // vn = root + offset [+ index * element]; CYCLE: vn = (the value of phi) + offset
+        int Walk(Varnode* vn, PcodeOp* phi, Root & root, int64_t & offset, int64_t & element, int depth = 0)
         {
             for(; depth < 24; ++depth)
             {
                 if(vn->isInput())
                 {
-                    const FuncProto & proto = fd->getFuncProto();
-                    for(int4 i = 0; i < proto.numParams(); ++i)
-                        if(proto.getParam(i)->getAddress() == vn->getAddr())
-                        {
-                            param = i;
-                            return PARAM;
-                        }
-                    return FAIL;
+                    root.param = ParamIndex(fd, vn);
+                    return root.param >= 0 ? ROOT : FAIL;
                 }
                 if(!vn->isWritten())
                     return FAIL;
                 PcodeOp* op = vn->getDef();
                 switch(op->code())
                 {
+                case CPUI_CALL:
+                case CPUI_CALLIND:
+                    // a pointer a function returned (malloc...)
+                    if(vn->getSize() != (int4)gArch->getDefaultDataSpace()->getAddrSize())
+                        return FAIL;
+                    root.call = op->getAddr().getOffset();
+                    return ROOT;
                 case CPUI_COPY:
                 case CPUI_CAST:
                     vn = op->getIn(0);
@@ -647,7 +778,10 @@ namespace
                     if(op->getIn(1)->isConstant())
                         offset += Signed(op->getIn(1)) * (int64_t)op->getIn(2)->getOffset();
                     else if(element == 0)
+                    {
                         element = (int64_t)op->getIn(2)->getOffset();
+                        bound = Bound(fd, op->getIn(1));
+                    }
                     else
                         return FAIL;
                     vn = op->getIn(0);
@@ -670,6 +804,7 @@ namespace
                     }
                     // base + index * size: the side that is a multiplication (or a shift) is the index
                     Varnode* base = nullptr;
+                    Varnode* index = nullptr;
                     int64_t size = 0;
                     int64_t extra = 0;
                     for(int k = 0; k < 2 && !base; ++k)
@@ -692,21 +827,23 @@ namespace
                         else
                             continue;
                         base = op->getIn(1 - k);
+                        index = m->getIn(0);
                         extra = add;
                     }
                     offset += extra;
                     if(!base && element == 0)
                     {
-                        // base + index, bytes: the side that leads to a parameter is the base
+                        // base + index, bytes: the side that leads to a root is the base
                         for(int k = 0; k < 2 && !base; ++k)
                         {
                             Walker probe{fd, open};
-                            int p = -1;
+                            Root r;
                             int64_t o = 0, e = 0;
-                            if(probe.Walk(op->getIn(k), phi, p, o, e, depth + 1) == PARAM
+                            if(probe.Walk(op->getIn(k), phi, r, o, e, depth + 1) == ROOT
                                && !UsedAsPointerOnly(op->getIn(1 - k)))
                             {
                                 base = op->getIn(k);
+                                index = op->getIn(1 - k);
                                 size = -1;          // an index in bytes: the elements' size is not known
                             }
                         }
@@ -714,11 +851,12 @@ namespace
                     if(!base || element != 0 || size == 0 || size > 4096)
                         return FAIL;
                     element = size;
+                    bound = Bound(fd, index);
                     vn = base;
                     break;
                 }
                 case CPUI_MULTIEQUAL:
-                    return Merge(op, phi, param, offset, element, depth);
+                    return Merge(op, phi, root, offset, element, depth);
                 default:
                     return FAIL;
                 }
@@ -726,37 +864,37 @@ namespace
             return FAIL;
         }
 
-        // a phi node: its inputs are the same base (a parameter + offset), a step from the phi itself (walking an
+        // a phi node: its inputs are the same base (a root + offset), a step from the phi itself (walking an
         // array), or a pointer loaded through the phi itself (walking a linked list)
-        int Merge(PcodeOp* op, PcodeOp* phi, int & param, int64_t & offset, int64_t & element, int depth)
+        int Merge(PcodeOp* op, PcodeOp* phi, Root & root, int64_t & offset, int64_t & element, int depth)
         {
             if(op == phi)
                 return CYCLE;
             if(std::find(open.begin(), open.end(), op) != open.end() || open.size() > 4)
                 return FAIL;
             open.push_back(op);
-            int found = -1;
+            Root found;
             int64_t base = 0, inner = 0, stride = 0;
             std::vector<int64_t> self;
             bool ok = true;
             for(int4 i = 0; i < op->numInput() && ok; ++i)
             {
                 Varnode* in = op->getIn(i);
-                int p = -1;
+                Root r;
                 int64_t o = 0, e = 0;
-                const int r = Walk(in, op, p, o, e, depth + 1);
-                if(r == PARAM)
+                const int res = Walk(in, op, r, o, e, depth + 1);
+                if(res == ROOT)
                 {
-                    if(found < 0)
+                    if(!found.valid())
                     {
-                        found = p;
+                        found = r;
                         base = o;
                         inner = e;
                     }
-                    else if(found != p || base != o || inner != e)
+                    else if(!(found == r) || base != o || inner != e)
                         ok = false;
                 }
-                else if(r == CYCLE && e == 0)
+                else if(res == CYCLE && e == 0)
                 {
                     if(o != 0 && stride != 0 && stride != o)
                         ok = false;
@@ -769,17 +907,17 @@ namespace
                     Varnode* v = in;
                     while(v->isWritten() && (v->getDef()->code() == CPUI_COPY || v->getDef()->code() == CPUI_CAST))
                         v = v->getDef()->getIn(0);
-                    int p2 = -1;
+                    Root r2;
                     int64_t o2 = 0, e2 = 0;
                     if(v->isWritten() && v->getDef()->code() == CPUI_LOAD
-                       && Walk(v->getDef()->getIn(1), op, p2, o2, e2, depth + 1) == CYCLE && e2 == 0)
+                       && Walk(v->getDef()->getIn(1), op, r2, o2, e2, depth + 1) == CYCLE && e2 == 0)
                         self.push_back(o2);
                     else
                         ok = false;
                 }
             }
             open.pop_back();
-            if(!ok || found < 0)
+            if(!ok || !found.valid())
                 return FAIL;
             if(stride != 0 && (inner != 0 || element != 0 || stride < 0))
                 return FAIL;
@@ -787,7 +925,7 @@ namespace
                 links.insert(links.end(), self.begin(), self.end());
             else if(!self.empty())
                 return FAIL;
-            param = found;
+            root = found;
             offset += base;
             if(stride != 0)
                 element = stride;
@@ -797,7 +935,7 @@ namespace
                     return FAIL;
                 element = inner;
             }
-            return PARAM;
+            return ROOT;
         }
     };
 
@@ -834,6 +972,33 @@ namespace
         return false;
     }
 
+    // a value only tested or changed by bits with constants (flags)
+    bool OnlyBits(Varnode* vn)
+    {
+        int uses = 0;
+        for(auto it = vn->beginDescend(); it != vn->endDescend(); ++it)
+        {
+            PcodeOp* op = *it;
+            const OpCode c = op->code();
+            if((c == CPUI_INT_AND || c == CPUI_INT_OR || c == CPUI_INT_XOR) && op->numInput() == 2
+               && (op->getIn(0)->isConstant() || op->getIn(1)->isConstant()))
+            {
+                ++uses;
+                continue;
+            }
+            if(c == CPUI_SUBPIECE || c == CPUI_INT_ZEXT || c == CPUI_CAST || c == CPUI_COPY)
+            {
+                if(op->getOut() && OnlyBits(op->getOut()))
+                {
+                    ++uses;
+                    continue;
+                }
+            }
+            return false;
+        }
+        return uses > 0;
+    }
+
     void ReportAccesses(Funcdata* fd, std::ostream & out)
     {
         const FuncProto & proto = fd->getFuncProto();
@@ -847,44 +1012,94 @@ namespace
         }
         Datatype* rt = proto.getOutputType();
         out << "ret " << (rt->getMetatype() == TYPE_VOID ? 0 : rt->getSize()) << " " << Kind(rt) << "\n";
-        std::set<std::pair<int, int64_t>> links;
+        std::set<std::pair<Root, int64_t>> links;
+        auto walk = [&](Varnode* vn, Root & root, int64_t & offset, int64_t & element, Walker & w) {
+            root = Root();
+            offset = element = 0;
+            return w.Walk(vn, nullptr, root, offset, element) == Walker::ROOT;
+        };
         for(auto it = fd->beginOpAlive(); it != fd->endOpAlive(); ++it)
         {
             PcodeOp* op = *it;
-            Walker w{fd};
-            int param = -1;
+            Root root;
             int64_t offset = 0, element = 0;
-            if(op->code() == CPUI_LOAD || op->code() == CPUI_STORE)
+            const OpCode code = op->code();
+            if(code == CPUI_LOAD || code == CPUI_STORE)
             {
-                if(w.Walk(op->getIn(1), nullptr, param, offset, element) != Walker::PARAM)
+                Walker w{fd};
+                if(!walk(op->getIn(1), root, offset, element, w))
                     continue;
-                const bool load = op->code() == CPUI_LOAD;
+                const bool load = code == CPUI_LOAD;
                 Varnode* value = load ? op->getOut() : op->getIn(2);
                 const bool ptr = load ? UsedAsPointer(value) : value->getHigh()->getType()->getMetatype() == TYPE_PTR;
-                out << "access " << param << " " << offset << " " << value->getSize() << " "
+                const std::string r = root.name();
+                out << "access " << r << " " << offset << " " << value->getSize() << " "
                     << (load ? "load" : "store") << " " << (ptr ? 1 : 0) << " " << element << " "
-                    << Kind(value->getHigh()->getType()) << "\n";
+                    << Kind(value->getHigh()->getType()) << " " << w.bound << "\n";
                 for(int64_t o : w.links)
-                    links.insert({param, o});
-            }
-            else if(op->code() == CPUI_CALL)
-            {
-                FuncCallSpecs* spec = fd->getCallSpecs(op);
-                if(!spec || spec->getEntryAddress().isInvalid())
+                    links.insert({root, o});
+                if(element != 0)
                     continue;
-                const uint64_t target = spec->getEntryAddress().getOffset();
+                if(load)
+                {
+                    if(OnlyBits(value))
+                        out << "flags " << r << " " << offset << "\n";
+                    // where the value goes: a call's argument, or the function called
+                    std::vector<Varnode*> values{value};
+                    for(size_t k = 0; k < values.size() && k < 8; ++k)
+                        for(auto d = values[k]->beginDescend(); d != values[k]->endDescend(); ++d)
+                        {
+                            PcodeOp* u = *d;
+                            const OpCode c = u->code();
+                            if((c == CPUI_COPY || c == CPUI_CAST || c == CPUI_INT_ZEXT || c == CPUI_INT_SEXT) && u->getOut())
+                                values.push_back(u->getOut());
+                            else if(c == CPUI_CALLIND && u->getIn(0) == values[k])
+                                out << "icall " << r << " " << offset << " " << Hex(u->getAddr().getOffset()) << " "
+                                    << (u->numInput() - 1) << " " << (u->getOut() ? u->getOut()->getSize() : 0) << "\n";
+                            else if(c == CPUI_CALL || c == CPUI_CALLIND)
+                                for(int4 j = 1; j < u->numInput(); ++j)
+                                    if(u->getIn(j) == values[k])
+                                        out << "use " << r << " " << offset << " " << Hex(u->getAddr().getOffset()) << " "
+                                            << CalleeOf(fd, u) << " " << (j - 1) << "\n";
+                        }
+                }
+                else
+                {
+                    Varnode* v = Strip(value);
+                    if(v->isWritten() && (v->getDef()->code() == CPUI_CALL || v->getDef()->code() == CPUI_CALLIND))
+                        out << "from " << r << " " << offset << " " << Hex(v->getDef()->getAddr().getOffset()) << " "
+                            << CalleeOf(fd, v->getDef()) << "\n";
+                }
+            }
+            else if(code == CPUI_CALL || code == CPUI_CALLIND)
+            {
+                const std::string callee = CalleeOf(fd, op);
+                const uint64_t site = op->getAddr().getOffset();
+                out << "call " << Hex(site) << " " << callee << " " << (op->getOut() ? op->getOut()->getSize() : 0);
+                for(int4 j = 1; j < op->numInput(); ++j)
+                {
+                    Varnode* a = Strip(op->getIn(j));
+                    if(a->isConstant())
+                        out << " " << (j - 1) << "=" << a->getOffset();
+                }
+                out << "\n";
                 for(int4 j = 1; j < op->numInput(); ++j)
                 {
                     Walker a{fd};
-                    param = -1;
-                    offset = element = 0;
-                    if(a.Walk(op->getIn(j), nullptr, param, offset, element) == Walker::PARAM && element == 0)
-                        out << "pass " << param << " " << offset << " " << Hex(target) << " " << (j - 1) << "\n";
+                    if(walk(op->getIn(j), root, offset, element, a) && element == 0)
+                        out << "pass " << root.name() << " " << offset << " " << Hex(site) << " " << callee << " "
+                            << (j - 1) << "\n";
                 }
+            }
+            else if(code == CPUI_RETURN && op->numInput() > 1)
+            {
+                Walker w{fd};
+                if(walk(op->getIn(1), root, offset, element, w) && element == 0)
+                    out << "returns " << root.name() << " " << offset << "\n";
             }
         }
         for(auto & l : links)
-            out << "link " << l.first << " " << l.second << "\n";
+            out << "link " << l.first.name() << " " << l.second << "\n";
     }
 
     bool Decompile(uint64_t address, const std::string & mode, std::string & text, std::string & error)
@@ -911,6 +1126,7 @@ namespace
                 fd->clear();
             TrackEntryRegisters(entry);
             ApplyPrototype(fd);
+            ApplyCallPrototypes(fd);
             fd->followFlow(Address(entry.getSpace(), 0), Address(entry.getSpace(), entry.getSpace()->getHighest()));
             if(fd->hasNoCode())
             {
@@ -1099,6 +1315,19 @@ int main(int argc, char** argv)
             else
                 table[std::stoull(a, nullptr, 16)] = rest;
             gDirty = true;     // functions already made keep their prototype: build again
+            Reply(true, "");
+        }
+        else if(command == "callproto")
+        {
+            // callproto <call address> <f ...>: the prototype a call is given (nothing: removed)
+            std::string a, rest;
+            args >> a;
+            std::getline(args, rest);
+            if(rest.find_first_not_of(' ') == std::string::npos)
+                gCallProtos.erase(std::stoull(a, nullptr, 16));
+            else
+                gCallProtos[std::stoull(a, nullptr, 16)] = rest;
+            gDirty = true;
             Reply(true, "");
         }
         else if(command == "constant")

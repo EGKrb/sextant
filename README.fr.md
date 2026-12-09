@@ -25,7 +25,7 @@ petit serveur), [LIEF](https://lief.re) pour les formats de fichiers et Qt (PySi
 | **Signatures** | 332 000 signatures de bibliothèques courantes, en plusieurs versions chacune, pour les chaînes de compilation usuelles (MinGW-w64 avec Clang ou GCC, Windows x64 et x86 ; Linux x86-64 et ARM64 à base de glibc ; voir plus bas) ; celles du runtime Visual C++ produites sur votre machine à partir de votre Visual Studio, la première fois qu'un programme Visual C++ en a besoin ; fonctions d'autres versions reconnues à leur code similaire ; fichiers `.sxsig` produits à partir de bibliothèques statiques (`.a`, `.lib`, `.o`, `.obj`, dont les relocations indiquent ce que l'édition de liens change) ou de binaires qui ont des noms ; fonctions trouvées dans des binaires sans symboles, y compris celles que l'analyse n'avait pas trouvées |
 | **Informations de type C++** | classes Visual C++ : descripteurs de type, localisateurs d'objets et tables de fonctions virtuelles nommés (`??_7bad_alloc@std@@6B@`), ce qui permet aussi de départager des fonctions qui se ressemblent |
 | **Décompilateur** | celui de Ghidra, avec les noms des fonctions, imports, variables globales et chaînes, les types et prototypes ; constantes lues dans la mémoire en lecture seule et RELRO/GOT ; `t9` (MIPS) et `r12` (PowerPC64) connus à l'entrée |
-| **Raffinement du pseudocode** | moins de variables temporaires : le résultat d'un appel utilisé une fois s'écrit dans l'expression qui l'utilise, appels imbriqués dans l'ordre où ils s'exécutent (`iVar1 = mix(walk(table),count_flagged(table,3));` là où Ghidra déclare trois variables) ; structures et tableaux reconstruits d'après l'usage des paramètres pointeurs (champs par position et taille, valeurs flottantes, tableaux dans une structure, tableaux de structures, structure qui pointe sur elle-même comme une liste) et donnés à toutes les fonctions par lesquelles passe le pointeur, appelants comme appelées, pour lire `param_1->field_20[param_2 & 3]`, `param_1 = param_1->field_18`, `param_1[i].field_4`, `values[i]` ; une structure que vous donnez à un paramètre (`Y`) se propage de la même façon |
+| **Raffinement du pseudocode** | moins de variables temporaires : le résultat d'un appel utilisé une fois s'écrit dans l'expression qui l'utilise, appels imbriqués dans l'ordre où ils s'exécutent (`iVar1 = mix(walk(table),count_flagged(table,3));` là où Ghidra déclare trois variables) ; structures et tableaux reconstruits d'après l'usage des pointeurs, paramètres ou variables locales recevant le résultat d'un appel (`p = malloc(0x48)`, fonction qui renvoie ce qu'elle a alloué) : champs par position et taille, valeurs flottantes, pointeurs de fonctions, tableaux dans une structure, tableaux de structures, structure qui pointe sur elle-même comme une liste ; taille de la structure d'après l'allocation (malloc, calloc, HeapAlloc, operator new...) ou un memset du tout, pour que le dernier champ, s'il est un tableau, ait sa longueur, et longueur des tableaux d'après la portée de leur index (`i & 7`, `i < 8`, un nombre donné par les appelants) ; champs nommés d'après leur usage (`next`, `prev`, `flags`, `func`, le paramètre de la fonction de bibliothèque qui reçoit la valeur comme `seconds` ou `hWnd`, `text`), `field_<position>` sinon, et `N` sur un champ dans le pseudocode le renomme. Le type va à toutes les fonctions par lesquelles passe le pointeur, appelants comme appelées, paramètres, valeurs de retour et, pour une fonction de bibliothèque comme malloc, au prototype de cet appel seul : `param_1->field_20[param_2 & 3]`, `param_1 = param_1->next`, `(*param_1->func)(param_1)`, `sleep(param_1->seconds)`, `param_1[i].field_4`, `values[i]` ; une structure que vous donnez à un paramètre (`Y`) se propage de la même façon |
 | **Listing** | segments, en-têtes de fonctions, étiquettes, instructions avec les noms dans leurs opérandes, commentaires de références croisées, chaînes, pointeurs (imports avec leur prototype), données typées, octets non définis |
 | **Graphe** | blocs de base disposés en couches, arêtes orthogonales qui contournent les blocs, branches vraie/fausse en vert/rouge, arêtes arrière sur le côté |
 | **Projet** | noms, commentaires (fin de ligne, répétables, avant, de fonction), fonctions créées/supprimées, types, prototypes, signets, points d'arrêt, patchs d'octets ; enregistrés dans `<binaire>.sxdb` (SQLite), seulement dès qu'on modifie quelque chose |
@@ -76,7 +76,7 @@ La fenêtre : `sextant-gui.exe programme.exe` (ou `python -m sextant gui program
 | `Échap` / `Ctrl+Entrée` | précédent / suivant |
 | `Espace` | listing / graphe |
 | `F5` | pseudo-code de la fonction courante |
-| `N` | renommer |
+| `N` | renommer (sur un champ dans le pseudocode : le champ de la structure) |
 | `;` / `:` | commentaire / commentaire répétable |
 | `X` | références croisées vers l'élément |
 | `P` / `Suppr` | créer / supprimer une fonction |
@@ -110,6 +110,7 @@ sextant decompile programme.exe 0x140001000
 sextant decompile programme.exe 0x140001000 --no-inline
 sextant refine programme.exe parse_options --show
 sextant refine programme.exe --all
+sextant field programme.exe auto_parse_options_1 field_8 next
 sextant xrefs programme.exe CreateFileW
 sextant rename programme.exe 0x140001000 parse_options
 sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
@@ -228,9 +229,12 @@ son nom, avec le commentaire *similar code, NN%*. Un programme lié à zlib 1.3.
   les noms, les types et prototypes, les zones en lecture seule et le contexte du processeur passent par un tube et
   le décompilateur répond en C.
 - `sextant/refine.py` reconstruit structures et tableaux : le décompilateur rapporte chaque lecture et écriture
-  faite à travers un paramètre (position, taille, indexée ou non, parcourue comme une liste) et chaque paramètre
-  transmis à une autre fonction (`decompile <adresse> accesses`) ; les paramètres qui reçoivent le même pointeur,
-  d'appel en appel, forment une structure, ajoutée aux types locaux et aux prototypes des fonctions. Les appelées
+  faite à travers un pointeur venu d'un paramètre ou du résultat d'un appel (position, taille, indexée ou non et
+  jusqu'où, parcourue comme une liste), les appels avec leurs arguments constants, et où vont pointeurs et valeurs
+  lues (arguments, valeur de retour, appels indirects) (`decompile <adresse> accesses`) ; les endroits qui
+  reçoivent le même pointeur, d'appel en appel et de retour en retour, forment une structure, ajoutée aux types
+  locaux, aux prototypes des fonctions et, pour une fonction de bibliothèque, au prototype de l'appel seul
+  (`callproto`, la substitution par appel de Ghidra). Les appelées
   sans prototype en reçoivent un provisoire, tiré de leur propre décompilation, pour qu'un pointeur transmis tel
   quel soit vu. L'écriture des résultats d'appels dans les expressions vient d'une modification de
   `ActionMarkExplicit` dans Ghidra (voir `third_party/ghidra/NOTICE`).
@@ -264,7 +268,9 @@ similaire ; des programmes Visual C++ (x64 et x86, `/MT`, avec la map de l'édit
 type et les signatures Visual C++ ; deux versions d'un programme (un bogue corrigé, une constante changée, une fonction supprimée et une
 ajoutée ; Linux avec symboles, Windows sans) et deux versions de zlib le patch diffing ; un programme dont la structure n'est atteinte que par des pointeurs
 (champs, tableau intérieur, liste, tableau de structures, appels dont le résultat sert une fois) le raffinement du
-pseudocode ; des programmes Windows sans
+pseudocode ; un programme qui alloue une structure avec malloc et la renvoie (liste, pointeur de fonction, drapeaux,
+valeur donnée à une fonction de bibliothèque, tableau en dernier champ) les structures issues d'appels, leur taille
+et les noms des champs ; des programmes Windows sans
 bibliothèque C (x64 et 32 bits) le débogueur ; des programmes
 Linux sans bibliothèque C (x86-64 et AArch64) le client GDB sous QEMU et gdbserver quand ils sont installés, et un
 serveur GDB écrit dans les tests le protocole partout.

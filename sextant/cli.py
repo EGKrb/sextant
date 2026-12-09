@@ -86,6 +86,8 @@ def main(argv=None):
             (["--add"], {"metavar": "HEADER", "help": "add the declarations of this C file"}),
             help="the project's C types (struct, union, enum, typedef)")
     command("settype", (["where"], {}), (["type"], {}), help="the type of the data at an address (\"\" removes it)")
+    command("field", (["struct"], {}), (["old"], {}), (["new"], {}),
+            help="rename a field of one of the project's structures (\"struct x\" or x)")
     command("prototype", (["where"], {}), (["decl"], {}), help="a function's C prototype (\"\" removes it)")
     command("sigapply", (["sigs"], {"nargs": "*", "metavar": "SIGFILE"}),
             (["--bundled"], {"action": "store_true", "help": "the signatures shipped with Sextant for this binary, "
@@ -243,7 +245,10 @@ def main(argv=None):
                 print()
             for a, decl in sorted(rec.prototypes.items()):
                 print(f"{a:#x}  {decl}")
-            print(f"{len(rec.structures)} structure(s), {len(rec.prototypes)} prototype(s)"
+            for a, decl in sorted(rec.call_types.items()):
+                print(f"{a:#x}  call: {decl}")
+            print(f"{len(rec.structures)} structure(s), {len(rec.prototypes)} prototype(s), "
+                  f"{len(rec.call_types)} call type(s)"
                   + (" (dry run: nothing changed)" if args.dry_run else ""))
             if args.show and not args.dry_run:
                 for a in where:
@@ -268,6 +273,12 @@ def main(argv=None):
                     print(f"enum {t.tag} {{ " + ", ".join(f"{k} = {v}" for k, v in t.values.items()) + " };")
                 elif isinstance(t, typesys.Typedef):
                     print(f"typedef {t.target.c(t.name)};")
+        elif c == "field":
+            from . import refine
+            try:
+                refine.rename_field(p, args.struct, args.old, args.new)
+            except (ValueError, typesys.CParseError) as e:
+                raise SystemExit(str(e))
         elif c == "settype":
             p.set_data_type(parse_where(p, args.where), args.type or None)
         elif c == "prototype":

@@ -52,3 +52,4 @@ Modified by Sextant: decompile/cpp/coreaction.hh, coreaction.cc (ActionMarkExpli
 result used once, soon after, inside the expression using it; ActionMarkImplied::checkImpliedCover: a call's target,
 which has no HighVariable, is skipped, and such a result may cross the calls that rule allowed), and merge.cc
 (Merge::mergeByDatatype: such a result is not merged with other variables of its type).
+Modified by Sextant: decompile/cpp/type.hh (TypeFactory::setLayout: a public way to set the fields of a structure or union).

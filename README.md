@@ -24,7 +24,7 @@ and Qt (PySide6) for the window.
 | **Signatures** | 332,000 signatures of common libraries, several versions of each, for the usual toolchains (MinGW-w64 with Clang or GCC, Windows x64 and x86; glibc-based Linux x86-64 and ARM64; see below); the Visual C++ runtime's made on your machine from your Visual Studio, the first time a Visual C++ program needs them; functions of other versions recognized by their similar code; `.sxsig` files made from static libraries (`.a`, `.lib`, `.o`, `.obj`, whose relocations show what the link changes) or from binaries that have names; functions found in stripped binaries, including those the analysis had not found |
 | **C++ run-time type information** | Visual C++ classes: type descriptors, object locators and virtual function tables named (`??_7bad_alloc@std@@6B@`), which also tells look-alike functions apart |
 | **Decompiler** | Ghidra's decompiler with the names of functions, imports, globals and strings, the types and prototypes; constants from read-only and RELRO/GOT memory; MIPS `t9` and PowerPC64 `r12` set on entry |
-| **Pseudocode refinement** | fewer temporaries: a call's result used once is printed inside the expression that uses it, nested calls in the order they run (`iVar1 = mix(walk(table),count_flagged(table,3));` where Ghidra declares three variables); structures and arrays recovered from how pointer parameters are used (fields by offset and size, floating-point values, arrays inside a structure, arrays of structures, a structure linking to itself as in a list) and given to every function the pointer goes through, callers and callees alike, so that the C reads `param_1->field_20[param_2 & 3]`, `param_1 = param_1->field_18`, `param_1[i].field_4`, `values[i]`; a structure you give a parameter (`Y`) goes the same way |
+| **Pseudocode refinement** | fewer temporaries: a call's result used once is printed inside the expression that uses it, nested calls in the order they run (`iVar1 = mix(walk(table),count_flagged(table,3));` where Ghidra declares three variables); structures and arrays recovered from how pointers are used, whether parameters or local variables holding what a call returned (`p = malloc(0x48)`, a function returning what it allocated): fields by offset and size, floating-point values, function pointers, arrays inside a structure, arrays of structures, a structure linking to itself as in a list; the structure's size from the allocation (malloc, calloc, HeapAlloc, operator new...) or a memset of the whole, so that a last field that is an array gets its length, and arrays' lengths from how far their index goes (`i & 7`, `i < 8`, a count the callers pass); fields named after their use (`next`, `prev`, `flags`, `func`, the library parameter the value goes to such as `seconds` or `hWnd`, `text`), `field_<offset>` otherwise, and `N` on a field in the pseudocode renames it. The type goes to every function the pointer goes through, callers and callees, parameters, return values and, for a library function such as malloc, the prototype of that one call: the C reads `param_1->field_20[param_2 & 3]`, `param_1 = param_1->next`, `(*param_1->func)(param_1)`, `sleep(param_1->seconds)`, `param_1[i].field_4`, `values[i]`; a structure you give a parameter (`Y`) goes the same way |
 | **Listing** | segments, function headers, labels, instructions with names in their operands, cross-reference comments, strings, pointers (imports with their prototype), typed data, undefined bytes |
 | **Graph** | layered layout of the basic blocks, orthogonal edges routed around the blocks, true/false branches in green/red, back edges on the side |
 | **Project** | names, comments (end of line, repeatable, before, function), created/deleted functions, types, prototypes, bookmarks, breakpoints, byte patches; saved in `<binary>.sxdb` (SQLite), only once something is changed |
@@ -74,7 +74,7 @@ The window: `sextant-gui.exe program.exe` (or `python -m sextant gui program.exe
 | `Esc` / `Ctrl+Enter` | back / forward |
 | `Space` | listing / graph |
 | `F5` | pseudocode of the current function |
-| `N` | rename |
+| `N` | rename (on a field in the pseudocode: the structure's field) |
 | `;` / `:` | comment / repeatable comment |
 | `X` | cross-references to the item |
 | `P` / `Del` | create / delete a function |
@@ -108,6 +108,7 @@ sextant decompile program.exe 0x140001000
 sextant decompile program.exe 0x140001000 --no-inline
 sextant refine program.exe parse_options --show
 sextant refine program.exe --all
+sextant field program.exe auto_parse_options_1 field_8 next
 sextant xrefs program.exe CreateFileW
 sextant rename program.exe 0x140001000 parse_options
 sextant decompile firmware.bin 0x8000100 --language ARM:LE:32:v8 --base 0x8000000
@@ -223,9 +224,11 @@ code is at least 80% the same as one signature's, and like no other one's, gets 
   names, the types and prototypes, the read-only ranges and the processor context are sent over a pipe and the
   decompiler answers with C.
 - `sextant/refine.py` recovers structures and arrays: the decompiler reports each load and store made through a
-  parameter (offset, size, indexed or not, walked like a list) and each parameter handed to another function
-  (`decompile <address> accesses`); the parameters holding the same pointer, across calls, make one structure,
-  added to the local types and to the functions' prototypes. Callees without a prototype get a stand-in one, from
+  pointer that comes from a parameter or a call's result (offset, size, indexed or not and how far, walked like a
+  list), the calls with their constant arguments, where pointers and loaded values go (arguments, the return value,
+  indirect calls) (`decompile <address> accesses`); the places holding the same pointer, across calls and returns,
+  make one structure, added to the local types, to the functions' prototypes and, for library functions, to the
+  prototype of the call alone (`callproto`, Ghidra's per-call override). Callees without a prototype get a stand-in one, from
   their own decompilation, so that a pointer passed on unchanged is seen. Results of calls are inlined by a change
   to Ghidra's `ActionMarkExplicit` (see `third_party/ghidra/NOTICE`).
 - `sextant/program.py` puts them together with the project database (`sextant/db.py`); the analysis itself is
@@ -254,7 +257,9 @@ program linking zlib statically (with and without its symbols) the shipped signa
 the linker's map) the run-time type information and the Visual C++ signatures; two versions of a program (a fixed bug,
 a changed constant, a function removed and one added; Linux with symbols, Windows without) and two releases of
 zlib the patch diffing; a program whose structure is reached only through pointers (fields, an array inside, a
-list, an array of them, calls whose results are used once) the pseudocode refinement; Windows programs without C library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
+list, an array of them, calls whose results are used once) the pseudocode refinement; a program allocating a structure with malloc and returning it (a list, a function pointer,
+flags, a value given to a library function, an array as last field) the structures from calls, their size and the
+field names; Windows programs without C library (x64 and 32-bit) the debugger; Linux programs without C library (x86-64 and AArch64) the GDB client under
 QEMU and gdbserver when they are installed, and a GDB server written in the tests the protocol everywhere.
 
 ## Licences

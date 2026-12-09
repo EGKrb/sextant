@@ -413,7 +413,22 @@ class MainWindow(QMainWindow):
             return
         a = self.current
         if self.tabs.currentWidget() is self.pseudo and self.pseudo.address is not None:
+            from .. import refine
             from .views import resolve
+            found = refine.field_at(p, self.pseudo.toPlainText(), self.pseudo.textCursor().position())
+            if found is not None:                    # a structure's field: renamed in the local types
+                struct, old = found
+                name = ask_text(self, "Rename field", f"Name of {struct}.{old}:", old)
+                if name is None or not name.strip() or name.strip() == old:
+                    return
+                try:
+                    refine.rename_field(p, struct, old, name.strip())
+                except (ValueError, typesys.CParseError) as e:
+                    QMessageBox.warning(self, "Rename field", str(e))
+                    return
+                self.local_types.load()
+                self.pseudocode()
+                return
             w = self.pseudo.word_under_cursor()
             t = resolve(p, w)
             a = t if t is not None else self.pseudo.address

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS patches (address INTEGER PRIMARY KEY, data BLOB NOT N
 CREATE TABLE IF NOT EXISTS local_types (id INTEGER PRIMARY KEY CHECK (id = 1), source TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS data_types (address INTEGER PRIMARY KEY, decl TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS breakpoints (address INTEGER PRIMARY KEY, kind TEXT NOT NULL, size INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS call_types (address INTEGER PRIMARY KEY, decl TEXT NOT NULL);
 """
 
 # comment kinds: "eol" (after the instruction), "repeat" (also shown where the address is referenced),
@@ -34,7 +35,8 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches", "local_types", "data_types", "breakpoints")
+USER_TABLES = ("names", "comments", "functions", "prototypes", "bookmarks", "patches", "local_types", "data_types", "breakpoints",
+               "call_types")
 
 
 class _Empty:
@@ -144,6 +146,16 @@ class Database:
             self._write().execute("INSERT OR REPLACE INTO prototypes VALUES (?, ?)", (address, decl))
         else:
             self._write().execute("DELETE FROM prototypes WHERE address = ?", (address,))
+        self._write().commit()
+
+    def call_types(self) -> dict[int, str]:
+        return dict(self.con.execute("SELECT address, decl FROM call_types"))
+
+    def set_call_type(self, address: int, decl: str | None) -> None:
+        if decl:
+            self._write().execute("INSERT OR REPLACE INTO call_types VALUES (?, ?)", (address, decl))
+        else:
+            self._write().execute("DELETE FROM call_types WHERE address = ?", (address,))
         self._write().commit()
 
     def bookmarks(self) -> dict[int, str]:

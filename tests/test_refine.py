@@ -1,5 +1,6 @@
 """Pseudocode refinement: calls' results inside the expressions that use them, structures and arrays recovered
-from pointer parameters and handed to every function the pointers go through (src/refine.c)."""
+from pointers and handed to every function the pointers go through (src/refine.c), pointers from calls,
+sizes, array lengths and field names (src/heap.c)."""
 import re
 
 import pytest
@@ -47,12 +48,12 @@ def test_accesses(sample):
     p = Program.open(sample(SAMPLE))
     fa = refine.function_accesses(p, at(p, "walk"))
     assert fa.params[0].pointer
-    offsets = {a.offset: a for a in fa.accesses[0]}
+    offsets = {a.offset: a for a in fa.accesses["p0"]}
     assert offsets[0].size == 4 and offsets[0x18].pointer
-    assert fa.links[0] == {0x18}                         # r = r->next: a list of the same structure
-    assert (0, 6, at(p, "checksum"), 0) in fa.passes      # checksum(r->name, ...)
+    assert fa.links["p0"] == {0x18}                      # r = r->next: a list of the same structure
+    assert [x for x in fa.passes if x[0] == "p0"][0][1:] == (6, next(iter(fa.calls)), at(p, "checksum"), 0)
     fa = refine.function_accesses(p, at(p, "count_flagged"))
-    assert {a.element for a in fa.accesses[0]} <= {0x30, 0x60}   # rs[i]: 48-byte elements (unrolled by 2)
+    assert {a.element for a in fa.accesses["p0"]} <= {0x30, 0x60}   # rs[i]: 48-byte elements (unrolled by 2)
 
 
 def test_layout_of_arrays():
@@ -78,11 +79,13 @@ def test_recover_and_propagate(sample):
     assert set(rec.prototypes) == {at(p, "update"), at(p, "score_of"), at(p, "total")}
     assert rec.prototypes[at(p, "total")].startswith("int total(int *param_1")
     t = p.types.lookup(s)
-    assert t.size == 0x24
-    assert [(f.offset, str(f.type)) for f in t.fields if f.name.startswith("field")] == [
-        (4, "short"), (0x10, "double"), (0x20, "int[1]")]
+    # 0x30: the array's 4 elements from total(r->counts, 4), whose index goes up to its second parameter
+    assert t.size == 0x30
+    assert [(f.offset, f.name, str(f.type)) for f in t.fields if not f.name.startswith("gap")] == [
+        (4, "flags", "unsigned short"), (0x10, "field_10", "double"), (0x20, "field_20", "int[4]")]
     c = p.decompile(at(p, "update"))
     assert "param_1->field_20[param_2 & 3]" in c
+    assert "param_1->flags" in c                                  # only tested and set by bits
     assert "param_1->field_10 = score_of(param_1);" in c
     c = p.decompile(at(p, "score_of"))
     assert "total(param_1->field_20,4)" in c and "param_1->field_10" in c
@@ -90,7 +93,7 @@ def test_recover_and_propagate(sample):
     # saved in the project
     p.close()
     q = Program.open(path)
-    assert q.types.lookup(s).size == 0x24
+    assert q.types.lookup(s).size == 0x30
     assert "->field_20[" in q.decompile(at(q, "update"))
 
 
@@ -105,7 +108,7 @@ def test_list_and_embedded_array(sample):
     p = Program.open(sample(SAMPLE))
     refine.recover(p, at(p, "walk"))
     c = p.decompile(at(p, "walk"))
-    assert "param_1 = param_1->field_18;" in c
+    assert "param_1 = param_1->next;" in c
     assert "checksum(param_1->field_6,10)" in c
     assert "param_1[uVar2]" in p.decompile(at(p, "checksum"))
 
@@ -141,3 +144,63 @@ def test_cli(sample, capsys):
     assert "int checksum(char *param_1, int param_2)" in out
     assert main(["decompile", path, "_start", "--no-inline"]) in (0, None)
     assert "mix(walk(" not in capsys.readouterr().out
+
+
+# ------------------------------------------------- pointers from calls, sizes, names (src/heap.c) ---
+
+HEAP = "heap-x86_64-linux-gnu.elf"
+
+
+def test_pointer_from_malloc(sample):
+    p = Program.open(sample(HEAP))
+    fa = refine.function_accesses(p, at(p, "new_item"))
+    roots = [r for r in fa.accesses if r.startswith("c")]          # the pointer malloc returned
+    assert len(roots) == 1
+    call = fa.calls[int(roots[0][1:], 16)]
+    assert call.callee == at(p, "malloc") and call.consts == {0: 0x48}
+    assert (roots[0], 0) in fa.returns
+    rec = refine.recover(p, at(p, "new_item"))
+    assert rec.structures == ["struct auto_new_item"]
+    # malloc keeps its prototype: the type goes to that one call
+    assert list(rec.call_types.values()) == ["struct auto_new_item *malloc(unsigned long __size)"]
+    # the structure goes back to new_item's callers (its result) and on to run (_start hands it over)
+    assert rec.prototypes[at(p, "new_item")].startswith("struct auto_new_item *new_item(")
+    assert rec.prototypes[at(p, "run")].startswith("int run(struct auto_new_item *param_1")
+    c = p.decompile(at(p, "new_item"))
+    assert "paVar1 = malloc(0x48);" in c and "paVar1->next = param_3;" in c
+    c = p.decompile(at(p, "_start"))
+    assert "paVar2 = new_item(2,\"second\",paVar1);" in c
+
+
+def test_size_bounds_and_names(sample):
+    p = Program.open(sample(HEAP))
+    refine.recover(p, at(p, "new_item"))
+    t = p.types.lookup("struct auto_new_item")
+    assert t.size == 0x48                                         # malloc(0x48)
+    fields = {f.offset: (f.name, str(f.type)) for f in t.fields}
+    assert fields[4] == ("flags", "unsigned int")                 # only tested and set by bits
+    assert fields[8] == ("next", "struct auto_new_item *")        # run walks the list through it
+    assert fields[0x10][0] == "func"                              # called
+    assert fields[0x18] == ("seconds", "unsigned int")            # given to sleep(unsigned int seconds)
+    assert fields[0x1c] == ("text", "char[12]")                   # given to strncpy, 12 bytes up to the array
+    assert fields[0x28] == ("field_28", "int[8]")                 # the last field: up to malloc's size (and i & 7)
+    c = p.decompile(at(p, "run"))
+    assert "(*param_1->func)(param_1);" in c
+    assert "sleep(param_1->seconds);" in c
+    assert "param_1->field_28[param_2 & 7]" in c
+    assert "param_1 = param_1->next;" in c
+
+
+def test_rename_field(sample):
+    path = sample(HEAP)
+    p = Program.open(path)
+    refine.recover(p, at(p, "new_item"))
+    c = p.decompile(at(p, "run"))
+    pos = c.index("field_28") + 2
+    assert refine.field_at(p, c, pos) == ("struct auto_new_item", "field_28")
+    refine.rename_field(p, "struct auto_new_item", "field_28", "hits")
+    assert "param_1->hits[param_2 & 7]" in p.decompile(at(p, "run"))
+    with pytest.raises(ValueError):
+        refine.rename_field(p, "auto_new_item", "hits", "next")      # taken
+    assert main(["field", path, "auto_new_item", "field_0", "key"]) in (0, None)
+    assert "->key" in Program.open(path).decompile(at(p, "new_item"))

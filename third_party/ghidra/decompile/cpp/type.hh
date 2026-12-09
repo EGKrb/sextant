@@ -862,6 +862,13 @@ protected:
   virtual Datatype *findById(const string &n,uint8 id,int4 sz);		///< Search by \e name and/or \e id
 public:
   TypeFactory(Architecture *g);	///< Construct a factory
+  /// Sextant: set the fields of a structure or union whose layout is already computed
+  void setLayout(const vector<TypeField> &fd,Datatype *ot,int4 newSize,int4 newAlign) {
+    if (ot->getMetatype() == TYPE_UNION)
+      setFields(fd,(TypeUnion *)ot,newSize,newAlign,0);
+    else
+      setFields(fd,vector<TypeBitField>(),(TypeStruct *)ot,newSize,newAlign,0);
+  }
   void setupSizes(void);	///< Derive some size information from Architecture
   void clear(void);		///< Clear out all types
   void clearNoncore(void);	///< Clear out non-core types
